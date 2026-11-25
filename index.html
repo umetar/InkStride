@@ -9,6 +9,11 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>Inkstride v21r77</title>
 <!--
+  v67 (段階1b): 書き出し・保存を全解像度化. 帯単位の GPU 合成 → PNG (ストリーム圧縮) / PSD (RLE, 範囲切り詰め, Unicode 名) / BPF v3 (チャンク単位 deflate).
+  v66 (段階1a): 全解像度ピクセル I/O (チャンク対応) を新設. サイズ変更/90°回転を GPU 化 (位置ずれ・取りこぼし修正, 表示は不変),
+       画像は新規レイヤーへ (透過保持), PSD はレイヤー範囲対応の非同期ストリーミング読み込み, サムネイルを GPU 縮小化.
+  v65: undo をチャンク対応 (piece 単位の snapshot / 容量基準の履歴 / 消しゴムを strokeBuf 経由に統一 / 大サイズは全面キーフレーム廃止).
+       再生を scratch (縮小コピー) 方式に作り直し (実キャンバスを触らない / 履歴を変更しない).
   v64: 再生(PLAY/深いundo)を実描画に一致. ストロークに実際の濃さ(始点補正後)・スタンプ間隔・形状を記録し, 再生は設定の再計算をしない. エア/鉛筆のスタンプ間引きを廃止.
   v63: 不透明度カーブにプリセット(標準/繊細)を追加 (ペン/マーカー/消しゴム). 既定・保存済みカーブは不変.
   v62: ブラシ(ペン/マーカー/消しゴム)の不透明度スライダーを非線形(指数3)に. 薄い側の分解能を拡大.
@@ -694,6 +699,19 @@ input[type=range].native::-webkit-slider-thumb{-webkit-appearance:none;width:22p
 <script>
 'use strict';
 // v60: ホーム画面アプリ(フルスクリーン)ではステータスバーが重なるため最低 20px を確保
+// v65: 再生中は上部ボタン (PLAY 以外) を無効化. scratch に差し替え中に保存/書き出し/新規などが走るのを防ぐ.
+(function(){
+  const lock=e=>{
+    try{
+      if(isReplaying&&e.target&&e.target.closest&&e.target.closest('#topbar')&&!e.target.closest('#tl-btn')){
+        e.stopImmediatePropagation();e.preventDefault();
+        if(e.type==='pointerdown')showToast('再生中は使えません');
+      }
+    }catch(_){}
+  };
+  document.addEventListener('pointerdown',lock,{capture:true,passive:false});
+  document.addEventListener('click',lock,{capture:true,passive:false});
+})();
 try{if(window.navigator.standalone===true||window.matchMedia('(display-mode: standalone), (display-mode: fullscreen)').matches)document.documentElement.style.setProperty('--sat-min','20px');}catch(e){}
 // ── グローバル変数 ────────────────────────────────────────
 let CW=2360,CH=1640;
@@ -1034,6 +1052,30 @@ precision highp float;in vec2 v_uv;uniform sampler2D u_tex;
 uniform vec2 u_srcOff;uniform vec2 u_srcScl;uniform float u_alpha; // v59: エアの最大濃度 (通常=1)
 out vec4 o;
 void main(){o=texture(u_tex,u_srcOff+v_uv*u_srcScl)*u_alpha;}`;
+// v66: 任意アフィン変換 (拡大縮小/90°回転/画像配置) + 縮小時はボックスフィルタ. チャンク単位で描く.
+//   dst(キャンバス座標) → src(キャンバス座標) = u_A*dst + u_b. src はチャンク 1 枚 (u_srcOrigin/u_srcSize).
+//   u_taps×u_taps 点をフットプリント内に等間隔に取り平均する (乗算済みアルファのまま線形平均 = 正しい縮小).
+const XF_FS=`#version 300 es
+precision highp float;
+uniform sampler2D u_src;
+uniform vec2 u_dstOrigin;uniform float u_dstH;
+uniform mat2 u_A;uniform vec2 u_b;
+uniform vec2 u_srcOrigin;uniform vec2 u_srcSize;
+uniform int u_taps;uniform int u_topDown;
+out vec4 o;
+void main(){
+  vec2 dst=vec2(u_dstOrigin.x+gl_FragCoord.x,u_dstOrigin.y+u_dstH-gl_FragCoord.y);
+  float n=float(u_taps);vec4 acc=vec4(0.0);
+  for(int j=0;j<8;j++){if(j>=u_taps)break;
+    for(int i=0;i<8;i++){if(i>=u_taps)break;
+      vec2 off=vec2((float(i)+0.5)/n-0.5,(float(j)+0.5)/n-0.5);
+      vec2 sc=u_A*(dst+off)+u_b;
+      vec2 lp=sc-u_srcOrigin;
+      float v=(u_topDown==1)?lp.y/u_srcSize.y:(u_srcSize.y-lp.y)/u_srcSize.y;
+      acc+=texture(u_src,vec2(lp.x/u_srcSize.x,v));
+    }}
+  o=acc/(n*n);
+}`;
 const STROKE_BLIT_FS=`#version 300 es
 precision highp float;
 in vec2 v_uv;
@@ -1113,8 +1155,10 @@ void main(){
 const PROG={};
 function compileShader(type,src){const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(s));return s;}
 function makeProgram(vs,fs){const p=gl.createProgram();gl.attachShader(p,compileShader(gl.VERTEX_SHADER,vs));gl.attachShader(p,compileShader(gl.FRAGMENT_SHADER,fs));gl.linkProgram(p);if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(p));return p;}
-const _ulCache=new Map();
-function ul(p,n){const k=p+'|'+n;let loc=_ulCache.get(k);if(loc===undefined){loc=gl.getUniformLocation(p,n);_ulCache.set(k,loc);}return loc;}
+// v66: 旧版はキャッシュのキーが「プログラムの文字列表現 + 名前」で, 全プログラムが同じ '[object WebGLProgram]' になり,
+//   同名のユニフォーム (u_screen, u_tex 等) が別プログラムの location を返しうる状態だった. プログラムごとに分けて保持する.
+const _ulCache=new WeakMap();
+function ul(p,n){let m=_ulCache.get(p);if(!m){m=new Map();_ulCache.set(p,m);}let loc=m.get(n);if(loc===undefined){loc=gl.getUniformLocation(p,n);m.set(n,loc);}return loc;}
 
 let strokeBufTex=null,strokeBufFBO=null,_abActive=false,_pencilMode=false,_sbNeedsClear=false;
 // Phase 4a: strokeBuf の canvas 座標オフセットとサイズ.
@@ -1220,7 +1264,8 @@ let _strokeBBox=null;        // {minX,minY,maxX,maxY} ストローク中に拡�
 let _strokeMaxRadius=0;      // ストローク中に観測した最大ブラシ半径 (パディング用)
 let _strokeShadowValid=false;// shadow が現ストロークの BEFORE を保持しているか
 let _strokeBeforeLayerId=null;// shadow が示すレイヤーID
-const MAX_STROKE_DIFF_INMEM=20; // rev38 fix: 200→20. 4x (9440×6560) では各 snapshot が
+const MAX_STROKE_DIFF_INMEM=50; // v65: 件数上限を 50 に拡大. 実際の制限は下記の容量 (GPU バイト数) で行う
+const STROKE_DIFF_BYTES_MAX=256*1024*1024;
 // 数十 MB になるため GPU メモリ蓄積で OOM クラッシュする. 20 で ~1-2GB 上限.
 
 // === rev23 案 B: GPU snapshot 化により rev21 の遅延キュー機構は撤去 ===
@@ -1538,6 +1583,8 @@ function initWebGL(){
   PROG.chunkBlit=makeProgram(QUAD_VS,CHUNK_BLIT_FS); // Phase 4b: チャンク blit 専用
   PROG.sb=makeProgram(QUAD_VS,STROKE_BLIT_FS);
   PROG.ref=makeProgram(QUAD_VS,REF_FS);
+  // v66: 変換シェーダーはコンパイルに失敗してもアプリ全体は起動させる (失敗時は拡大縮小/回転/画像配置だけ使えない)
+  try{PROG.xf=makeProgram(QUAD_VS,XF_FS);}catch(e){console.error('xf shader',e);PROG.xf=null;}
   initCompUniforms();
   brushVAO=gl.createVertexArray();gl.bindVertexArray(brushVAO);
   const qv=new Float32Array([-1,-1,1,-1,-1,1,-1,1,1,-1,1,1]);
@@ -1600,7 +1647,7 @@ function flushBrushGPU(){
   const baseO=opac!==undefined?opac:1.0;
   const [r,g,b,a]=inkRGBA;
   gl.enable(gl.BLEND);
-  if(eraserOn||(inkTransparent && !_abActive)){
+  if(!_abActive&&(eraserOn||inkTransparent)){ // v65: 消しゴムは通常 strokeBuf 経由 (ここは strokeBuf が無い場合の直接描画)
     gl.blendEquation(gl.FUNC_ADD);
     gl.blendFuncSeparate(gl.ZERO,gl.ONE,gl.ZERO,gl.ONE_MINUS_SRC_ALPHA);
     gl.uniform4f(ul(PROG.brush,'u_inkColor'),0,0,0,baseO);
@@ -1611,7 +1658,7 @@ function flushBrushGPU(){
     gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
     gl.uniform4f(ul(PROG.brush,'u_inkColor'),inkTransparent?0:r,inkTransparent?0:g,inkTransparent?0:b,1.0);
     gl.uniform1i(ul(PROG.brush,'u_erase'),0);
-  } else if(inkTransparent && _abActive){
+  } else if((inkTransparent||eraserOn) && _abActive){ // v65: 消しゴムも透明描画と同じ経路 (MAX で濃度を決め, コミットで消去)
     gl.blendEquation(gl.MAX);
     gl.blendFunc(gl.ONE,gl.ONE);
     gl.uniform4f(ul(PROG.brush,'u_inkColor'),0,0,0,baseO);
@@ -1797,7 +1844,7 @@ function compositeAndDisplay(){
     gl.uniform1i(ul(PROG.sb,'u_flip'),flipState?1:0);
     gl.uniform2f(ul(PROG.sb,'u_sbOffset'),_sbOffsetX,_sbOffsetY);
     gl.uniform2f(ul(PROG.sb,'u_sbSize'),_sbW,_sbH);
-    gl.uniform1i(ul(PROG.sb,'u_previewMode'),inkTransparent?1:0);
+    gl.uniform1i(ul(PROG.sb,'u_previewMode'),(inkTransparent||eraserOn)?1:0);
     gl.uniform1f(ul(PROG.sb,'u_strokeOpac'),_airMode?_airOpac:1.0);
     // rev39: アクティブレイヤーのブレンドモードを渡す
     const activeBlend=gLayers[gActiveIdx]?gLayers[gActiveIdx].blend:'normal';
@@ -1851,7 +1898,7 @@ function beginStroke(sx,sy,f,isTap){
   stabClear();_crBuf=[];lastDrawPt=null;
   _resetStrokeBBox();
   const isPencil=eraserOn?TOOLS.eraser.pencil:(activeTool==='marker'?TOOLS.marker.pencil:TOOLS.pen.pencil);
-  _abActive=(!eraserOn)&&!!strokeBufFBO;
+  _abActive=!!strokeBufFBO; // v65: 消しゴムも strokeBuf 経由 (チャンク対応 + レイヤー全面コピー廃止)
   {
     // v59: 形状 3 = エア. スタンプ式 (_pencil 経路) を使う.
     const _tl=eraserOn?TOOLS.eraser:(activeTool==='marker'?TOOLS.marker:TOOLS.pen);
@@ -1881,7 +1928,7 @@ function beginStroke(sx,sy,f,isTap){
     gl.bindFramebuffer(gl.FRAMEBUFFER,strokeBufFBO);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);gl.bindFramebuffer(gl.FRAMEBUFFER,null);
     _sbNeedsClear=false;
   } else {
-    _captureLayerShadow();
+    // v65: strokeBuf が無い異常系のみ. 以前の全面 shadow コピー (4x で約 248MB/ストローク) は廃止
   }
   _strokeOnset=0;_strokePointCount=0;
   _startReleased=!_startHoldWanted();_startHoldT0=0; // v61
@@ -2122,16 +2169,8 @@ function finishStroke(_tag){
   // 旧 (rev21 まで): readPixels で CPU 側 Uint8Array に取得 (同期 stall 30-100ms).
   // 新 (rev23): _snapshotBBoxToTexture で GPU テクスチャに blit copy (瞬時).
   const bbox=_finalizeStrokeBBox();
+  // v65: BEFORE は各チャンクへのコミット直前に piece として保存される (_stashBeforePiece). ここでは取り出しのみ.
   let _bboxBeforeSnap=null;
-  if(bbox && _recStroke && gLayers[gActiveIdx]){
-    if(_abActive && !inkTransparent){
-      _bboxBeforeSnap=_snapshotBBoxToTexture(gLayers[gActiveIdx].fbo,bbox);
-    } else if(_abActive && inkTransparent){
-      _bboxBeforeSnap=_snapshotBBoxToTexture(gLayers[gActiveIdx].fbo,bbox);
-    } else if(_strokeShadowValid && _layerShadowFBO){
-      _bboxBeforeSnap=_snapshotBBoxToTexture(_layerShadowFBO,bbox);
-    }
-  }
 
   if(_abActive&&strokeBufFBO){
     const layer=gLayers[gActiveIdx];
@@ -2152,6 +2191,7 @@ function finishStroke(_tag){
         // Phase 4b sparse: 交差があれば実体化
         if(!c.fbo)_ensureChunk(layer,rx,ry);
         if(!c.fbo)continue; // 確保失敗
+        _stashBeforePiece(layer,rx,ry,c,ix0,iy0,ix1,iy1); // v65: コミット直前の状態を保存
         _dbgBlitCount++;
         // 交差領域: チャンク FBO 上の viewport
         const cLocalX=ix0-c.ox, cLocalY=iy0-c.oy;
@@ -2170,7 +2210,7 @@ function finishStroke(_tag){
         gl.uniform2f(ul(PROG.chunkBlit,'u_srcOff'),srcU0,srcV0);
         gl.uniform1f(ul(PROG.chunkBlit,'u_alpha'),_strokeCommitAlpha());gl.uniform2f(ul(PROG.chunkBlit,'u_srcScl'),srcUW,srcVH);
         gl.enable(gl.BLEND);gl.blendEquation(gl.FUNC_ADD);
-        if(inkTransparent){
+        if(inkTransparent||eraserOn){
           gl.blendFuncSeparate(gl.ZERO,gl.ONE_MINUS_SRC_ALPHA,gl.ZERO,gl.ONE_MINUS_SRC_ALPHA);
         } else {
           gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
@@ -2191,9 +2231,10 @@ function finishStroke(_tag){
   // ===== rev23 案 B: AFTER も GPU snapshot で即時取得 =====
   // 旧 (rev21): _pendingAfterReads キューに push して次フレームで readPixels 処理.
   // 新 (rev23): blit copy なので同期 stall ゼロ. その場で取得.
+  _bboxBeforeSnap=_collectBeforeSnap();
   let _bboxAfterSnap=null;
   if(bbox && _recStroke && gLayers[gActiveIdx] && _bboxBeforeSnap){
-    _bboxAfterSnap=_snapshotBBoxToTexture(gLayers[gActiveIdx].fbo,bbox);
+    _bboxAfterSnap=_snapshotLayerBBox(gLayers[gActiveIdx],bbox); // v65: チャンク対応
   }
   if(_recStroke){
     if(bbox && _bboxBeforeSnap && _bboxAfterSnap && gLayers[gActiveIdx]){
@@ -2354,6 +2395,7 @@ function _resetStrokeBBox(){
   _strokeBBox=null;_strokeMaxRadius=0;
   _strokeShadowValid=false;_strokeBeforeLayerId=null;
   _strokeTileSet=null; // Phase 2
+  _disposeBeforePieces(); // v65
 }
 // Phase 4a Step B: ストロークが strokeBuf 窓を超えた場合の中間コミット.
 // strokeBuf の内容を layer.fbo にコミットし, strokeBuf をクリア, 窓を再配置.
@@ -2373,6 +2415,7 @@ function _midCommitStrokeBuf(){
     if(ix0>=ix1||iy0>=iy1)continue;
     if(!c.fbo)_ensureChunk(layer,rx,ry);
     if(!c.fbo)continue;
+    _stashBeforePiece(layer,rx,ry,c,ix0,iy0,ix1,iy1); // v65
     const cLocalX=ix0-c.ox,cLocalY=iy0-c.oy,iw=ix1-ix0,ih=iy1-iy0;
     const glY=c.ch-cLocalY-ih;
     const srcU0=(ix0-_sbOffsetX)/_sbW,srcV0=1.0-(iy1-_sbOffsetY)/_sbH;
@@ -2384,7 +2427,7 @@ function _midCommitStrokeBuf(){
     gl.uniform2f(ul(PROG.chunkBlit,'u_srcOff'),srcU0,srcV0);
     gl.uniform1f(ul(PROG.chunkBlit,'u_alpha'),_strokeCommitAlpha());gl.uniform2f(ul(PROG.chunkBlit,'u_srcScl'),srcUW,srcVH);
     gl.enable(gl.BLEND);gl.blendEquation(gl.FUNC_ADD);
-    if(inkTransparent){gl.blendFuncSeparate(gl.ZERO,gl.ONE_MINUS_SRC_ALPHA,gl.ZERO,gl.ONE_MINUS_SRC_ALPHA);}
+    if(inkTransparent||eraserOn){gl.blendFuncSeparate(gl.ZERO,gl.ONE_MINUS_SRC_ALPHA,gl.ZERO,gl.ONE_MINUS_SRC_ALPHA);}
     else{gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);}
     gl.bindVertexArray(quadVAO);gl.drawArrays(gl.TRIANGLES,0,6);gl.bindVertexArray(null);
     gl.disable(gl.BLEND);
@@ -2488,71 +2531,83 @@ function _readBBoxFromFBO(fbo,bbox){
 // 平均 256x256 = 256KB. 200 ストローク履歴で BEFORE/AFTER 2 つずつ → 100MB.
 // 既存の MAX_STROKE_DIFF_INMEM = 200 制限と _trimStrokeDiffMemory で管理.
 
-function _snapshotBBoxToTexture(srcFbo, bbox){
-  // bbox 領域を GPU テクスチャに blit copy する.
-  // 戻り値: {tex, fbo, bbox} (失敗時 null)
-  if(!bbox || bbox.w<=0 || bbox.h<=0)return null;
+// ===== v65: チャンク対応 GPU スナップショット (U1) =====
+// 旧版は layer.fbo (= 最初のチャンク) の座標系固定だったため, 4096 を超えるキャンバスでは
+// 他チャンクにまたがるストロークを正しく保存/復元できなかった.
+// 新版: 1 snapshot = 複数 piece. piece = 「チャンクとの交差矩形」を bbox 大のテクスチャへ blit したもの.
+//   BEFORE は各チャンクへコミットする直前に piece を取る (長いストロークの中間コミットにも対応).
+//   AFTER はコミット後に bbox と交差する実体化済みチャンクから取る.
+function _chunkGrid(layer){return layer.chunks||[[{tex:layer.tex,fbo:layer.fbo,cw:CW,ch:CH,ox:0,oy:0}]];}
+function _snapPiece(c,rx,ry,ix0,iy0,ix1,iy1){
+  const w=ix1-ix0,h=iy1-iy0;
+  if(w<=0||h<=0||!c||!c.fbo)return null;
   try{
-    const tex = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, bbox.w, bbox.h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.bindTexture(gl.TEXTURE_2D, null);
-    const fbo = gl.createFramebuffer();
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-    // rev24: gl.checkFramebufferStatus を撤去 (取りこぼし対策).
-    // 旧: GPU 同期点で iOS Safari では数 ms × 2 回 (BEFORE + AFTER) 発生し,
-    //     pointerup の同期処理時間を押し上げ次の pointerdown が WebKit に
-    //     ヒューリスティックで取りこぼされる原因の 1 つになっていた.
-    // 新: 標準パラメータ (RGBA8 / NEAREST / CLAMP) でテクスチャ作成しているので
-    //     framebuffer 完全性は常に成立すると仮定して呼出を省略.
-    // src FBO の bbox 部分を新 FBO の全体にコピー
-    // GL 座標系 (y=0=bottom) を考慮
-    const glY = CH - (bbox.y + bbox.h);
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, srcFbo);
-    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, fbo);
-    gl.blitFramebuffer(
-      bbox.x, glY, bbox.x + bbox.w, glY + bbox.h,
-      0, 0, bbox.w, bbox.h,
-      gl.COLOR_BUFFER_BIT, gl.NEAREST
-    );
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
-    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
-    return {tex, fbo, w:bbox.w, h:bbox.h};
-  }catch(e){
-    console.warn('snapshotBBoxToTexture failed', e);
-    return null;
-  }
+    const tex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,tex);
+    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,w,h,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+    gl.bindTexture(gl.TEXTURE_2D,null);
+    const fbo=gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER,fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,tex,0);
+    const lx=ix0-c.ox,ly=iy0-c.oy,glY=c.ch-ly-h; // チャンクローカル + GL Y 反転
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER,c.fbo);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,fbo);
+    gl.blitFramebuffer(lx,glY,lx+w,glY+h,0,0,w,h,gl.COLOR_BUFFER_BIT,gl.NEAREST);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER,null);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+    return {rx,ry,lx,ly,w,h,tex,fbo};
+  }catch(e){console.warn('snapPiece failed',e);return null;}
 }
-
-function _restoreBBoxFromTexture(snap, dstFbo, bbox){
-  // snapshot された bbox テクスチャを layer FBO の指定位置に書き戻す (blit).
-  if(!snap || !snap.fbo || !bbox)return false;
-  try{
-    const glY = CH - (bbox.y + bbox.h);
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, snap.fbo);
-    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, dstFbo);
-    gl.blitFramebuffer(
-      0, 0, snap.w, snap.h,
-      bbox.x, glY, bbox.x + bbox.w, glY + bbox.h,
-      gl.COLOR_BUFFER_BIT, gl.NEAREST
-    );
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
-    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
-    return true;
-  }catch(e){
-    console.warn('restoreBBoxFromTexture failed', e);
-    return false;
+function _snapshotLayerBBox(layer,bbox){
+  if(!layer||!bbox)return null;
+  const grid=_chunkGrid(layer),pieces=[];let bytes=0;
+  for(let ry=0;ry<grid.length;ry++)for(let rx=0;rx<grid[ry].length;rx++){
+    const c=grid[ry][rx];if(!c.fbo)continue; // 未実体化 = 何も描かれていない
+    const p=_snapPiece(c,rx,ry,Math.max(bbox.x,c.ox),Math.max(bbox.y,c.oy),Math.min(bbox.x+bbox.w,c.ox+c.cw),Math.min(bbox.y+bbox.h,c.oy+c.ch));
+    if(p){pieces.push(p);bytes+=p.w*p.h*4;}
   }
+  return pieces.length?{pieces,bytes,rev:false}:null;
 }
-
+// ストローク中の BEFORE piece (コミット直前に積む). 取り出し順と逆順に復元して最古の状態を最後に書く.
+let _strokeBeforePieces=[];
+function _stashBeforePiece(layer,rx,ry,c,ix0,iy0,ix1,iy1){
+  if(!_recStroke||!_strokeBBox)return;
+  const bb=_finalizeStrokeBBox();if(!bb)return;
+  const p=_snapPiece(c,rx,ry,Math.max(ix0,bb.x),Math.max(iy0,bb.y),Math.min(ix1,bb.x+bb.w),Math.min(iy1,bb.y+bb.h));
+  if(p)_strokeBeforePieces.push(p);
+}
+function _collectBeforeSnap(){
+  const ps=_strokeBeforePieces;_strokeBeforePieces=[];
+  if(!ps.length)return null;
+  let bytes=0;for(const q of ps)bytes+=q.w*q.h*4;
+  return {pieces:ps,bytes,rev:true};
+}
+function _disposeBeforePieces(){for(const q of _strokeBeforePieces)_disposeSnapshot(q);_strokeBeforePieces=[];}
+function _restoreSnapshot(layer,snap){
+  if(!layer||!snap||!snap.pieces)return false;
+  const grid=_chunkGrid(layer);
+  const list=snap.rev?[...snap.pieces].reverse():snap.pieces;
+  for(const q of list){
+    let c=grid[q.ry]&&grid[q.ry][q.rx];
+    if(c&&!c.fbo)c=_ensureChunk(layer,q.rx,q.ry)||c;
+    if(!c||!c.fbo||!q.fbo)continue;
+    const glY=c.ch-q.ly-q.h;
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER,q.fbo);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,c.fbo);
+    gl.blitFramebuffer(0,0,q.w,q.h,q.lx,glY,q.lx+q.w,glY+q.h,gl.COLOR_BUFFER_BIT,gl.NEAREST);
+  }
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER,null);
+  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,null);
+  return true;
+}
 function _disposeSnapshot(snap){
   if(!snap)return;
   try{
+    if(snap.pieces){for(const q of snap.pieces)_disposeSnapshot(q);snap.pieces=null;return;}
     if(snap.fbo){gl.deleteFramebuffer(snap.fbo);snap.fbo=null;}
     if(snap.tex){gl.deleteTexture(snap.tex);snap.tex=null;}
   }catch(_){}
@@ -2598,41 +2653,48 @@ function _writeBBoxToLayer(layer,bbox,rgba){
 }
 function _applyStrokeDiff(entry,direction){
   // direction: 'before' | 'after'
-  if(!entry||!entry.bbox||!entry.layerId)return false;
+  if(!entry||!entry.layerId)return false;
   const layer=gLayers.find(l=>l.id===entry.layerId);
   if(!layer)return false;
-  // rev23 案 B: GPU snapshot 経路を優先. レガシー CPU pixel data はフォールバック.
   const snap = direction==='before' ? entry.beforeSnap : entry.afterSnap;
-  if(snap){
-    return _restoreBBoxFromTexture(snap, layer.fbo, entry.bbox);
-  }
+  if(snap&&snap.pieces)return _restoreSnapshot(layer,snap); // v65: チャンク対応
+  if(!entry.bbox)return false;
   const data=direction==='before'?entry.before:entry.after;
   if(!data)return false; // 破棄済み or 失敗
   _writeBBoxToLayer(layer,entry.bbox,data);
   return true;
 }
+// v65 (U3): 件数 + 容量 (GPU バイト数) で履歴を制限. 最新の 1 件は常に保持.
 function _trimStrokeDiffMemory(){
-  // 古い stroke_diff の pixel data を解放 (オブジェクトは残し timelapse 互換性維持)
-  let kept=0;
+  let kept=0,bytes=0;
   for(let i=timeline.length-1;i>=0;i--){
     const e=timeline[i];
-    if(e && e.type==='keyframe' && e.label==='stroke_diff'){
-      kept++;
-      if(kept>MAX_STROKE_DIFF_INMEM){
-        // rev23 案 B: GPU snapshot も破棄 (テクスチャと FBO 解放)
-        if(e.beforeSnap){_disposeSnapshot(e.beforeSnap);e.beforeSnap=null;}
-        if(e.afterSnap){_disposeSnapshot(e.afterSnap);e.afterSnap=null;}
-        e.before=null;
-        e.after=null;
-        e.compacted=true;
-      }
+    if(!(e && e.type==='keyframe' && e.label==='stroke_diff'))continue;
+    if(!(e.beforeSnap||e.afterSnap||e.before||e.after))continue; // 既に破棄済み
+    const eb=(e.beforeSnap?(e.beforeSnap.bytes||0):0)+(e.afterSnap?(e.afterSnap.bytes||0):0);
+    kept++;bytes+=eb;
+    if(kept>1&&(kept>MAX_STROKE_DIFF_INMEM||bytes>STROKE_DIFF_BYTES_MAX)){
+      if(e.beforeSnap){_disposeSnapshot(e.beforeSnap);e.beforeSnap=null;}
+      if(e.afterSnap){_disposeSnapshot(e.afterSnap);e.afterSnap=null;}
+      e.before=null;e.after=null;e.compacted=true;
     }
   }
 }
 
 // ── タイムライン操作 ──────────────────────────────────────
 function _tlPush(entry){
-  if(timelinePos<timeline.length-1) timeline.length=timelinePos+1;
+  if(_scr)return; // v65: scratch 再生中は履歴を一切変更しない
+  if(timelinePos<timeline.length-1){
+    // v65: redo 側に残っていた分の GPU snapshot も解放 (従来は漏れていた)
+    for(let i=timelinePos+1;i<timeline.length;i++){
+      const e=timeline[i];
+      if(e&&e.type==='keyframe'&&e.label==='stroke_diff'){
+        if(e.beforeSnap){_disposeSnapshot(e.beforeSnap);e.beforeSnap=null;}
+        if(e.afterSnap){_disposeSnapshot(e.afterSnap);e.afterSnap=null;}
+      }
+    }
+    timeline.length=timelinePos+1;
+  }
   timeline.push(entry);timelinePos=timeline.length-1;
   // Phase 2′: 80エントリ硬上限を撤廃。代わりに pixel data の総メモリを bbox 件数で制限。
   // タイムライン自体はオブジェクト数で緩く上限を持つ (タイムラプス用に保持)。
@@ -2658,11 +2720,13 @@ function _tlPush(entry){
       // 0 (初期 KF) は残す
       timeline.splice(1,removeCount);
       timelinePos=Math.max(0,timelinePos-removeCount);
+      _disposeReplayBase();_needBase=false; // v65: 古い履歴を削ったので再生の基準状態は無効
     }
   }
 }
 function _insertKeyframe(){
   _strokeCount=0;
+  if(_scr||!_keyframeAffordable())return; // v65: 大サイズでは全面キーフレームを作らない
   // アイドル時間にキーフレームを作成（メインスレッドをブロックしない）
   // 非同期キーフレーム生成（Worker packBits + rAF yield）
   const snapPosAtInsert=timelinePos; // 挿入開始時のposition記録
@@ -2685,6 +2749,8 @@ function _insertKeyframe(){
 // ストローク記録
 function snapshotBeforeStroke(){
   if(!gLayers[gActiveIdx])return;
+  if(_needBase){try{_captureReplayBase();}catch(e){console.warn('replay base',e);}} // v65
+  _ensureTimelineBase();
   _recStroke={
     type:'stroke',
     tool:activeTool,
@@ -2752,7 +2818,9 @@ const deferCapture=()=>captureStroke();
 
 // 全操作イベント記録（ストローク以外）
 function _rec(ev){
+  if(_scr)return; // v65
   _recStroke=null;
+  _ensureTimelineBase();
   _tlPush(ev);
   _strokeCount++;
   if(_strokeCount>=KEYFRAME_EVERY)_insertKeyframe();
@@ -2760,10 +2828,15 @@ function _rec(ev){
 
 // 構造変化（選択変形確定・BPFロードなど）→ キーフレーム
 function captureNow(label){
+  if(_scr)return; // v65: scratch 再生中は記録しない
+  if(_needBase){try{_captureReplayBase();}catch(e){console.warn('replay base',e);}} // v65: 再生の基準状態 (デバウンスより先)
   if(undoBusy)return;
   const now=Date.now();if(now-lastCaptureTime<400)return;
   lastCaptureTime=now;
   _recStroke=null;_strokeCount=0;
+  // v65 (U4): 4096 を超えるキャンバスでは全面キーフレームを作らない (4x で 1 レイヤー約 236MB の同期 readPixels になるため).
+  //   代わりに位置合わせ用のマーカーだけ置く. この場合ストローク以外の操作 (レイヤー結合/変形等) は undo できない.
+  if(!_keyframeAffordable()){_ensureTimelineBase();return;}
   _tlPush({type:'keyframe',label:label||'operation',snap:readAllLayers()});
 }
 
@@ -2776,7 +2849,7 @@ function _replayStroke(s,scW,scH){
   const _savedTool=activeTool;activeTool=s.eraserOn?'pen':(s.tool||'pen');
   // リプレイ: beginStrokeと同じ_abActive判定 (Phase 3: 透明色も含む)
   const _savedAbActive=_abActive;
-  if(strokeBufFBO&&!s.eraserOn){
+  if(strokeBufFBO){ // v65: 消しゴムも strokeBuf 経由
     _abActive=true;
     _sbOffsetX=0;_sbOffsetY=0;
     _sbW=strokeBufTex?Math.min(CW,4096):CW;
@@ -2867,7 +2940,7 @@ function _replayStroke(s,scW,scH){
   }
   if(segCount>0)flushBrushGPU();
   // strokeBuf → layer コミット (Phase 4b: multi-chunk)
-  if(_abActive&&strokeBufFBO&&!s.eraserOn){
+  if(_abActive&&strokeBufFBO){
     const rl=gLayers[gActiveIdx];
     if(rl){
       const chunks=rl.chunks||[[{tex:rl.tex,fbo:rl.fbo,cw:CW,ch:CH,ox:0,oy:0}]];
@@ -2888,7 +2961,7 @@ function _replayStroke(s,scW,scH){
         gl.uniform2f(ul(PROG.chunkBlit,'u_srcOff'),srcU0,srcV0);
         gl.uniform1f(ul(PROG.chunkBlit,'u_alpha'),_strokeCommitAlpha());gl.uniform2f(ul(PROG.chunkBlit,'u_srcScl'),iw/_sbW,ih/_sbH);
         gl.enable(gl.BLEND);gl.blendEquation(gl.FUNC_ADD);
-        if(s.inkTransparent){gl.blendFuncSeparate(gl.ZERO,gl.ONE_MINUS_SRC_ALPHA,gl.ZERO,gl.ONE_MINUS_SRC_ALPHA);}
+        if(s.inkTransparent||s.eraserOn){gl.blendFuncSeparate(gl.ZERO,gl.ONE_MINUS_SRC_ALPHA,gl.ZERO,gl.ONE_MINUS_SRC_ALPHA);}
         else{gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);}
         gl.bindVertexArray(quadVAO);gl.drawArrays(gl.TRIANGLES,0,6);gl.bindVertexArray(null);
         gl.disable(gl.BLEND);
@@ -2996,7 +3069,7 @@ function _restoreToPos(pos){
   let kf=-1;
   for(let i=pos;i>=0;i--){
     const e=timeline[i];
-    if(e && e.type==='keyframe' && e.label!=='stroke_diff'){kf=i;break;}
+    if(e && e.type==='keyframe' && e.label!=='stroke_diff' && e.snap){kf=i;break;} // v65: snap を持つものだけ anchor
   }
   if(kf<0){undoBusy=false;return;}
   _restoreKeyframeSnap(timeline[kf].snap);
@@ -3007,11 +3080,11 @@ function _restoreToPos(pos){
     if(e.type==='keyframe' && e.label==='stroke_diff'){
       // pixel data があれば bbox 適用 (高速)
       // 無ければ直前の stroke エントリが既に再描画している前提
-      if(e.before && e.after) _applyStrokeDiff(e,'after');
+      if(e.afterSnap||(e.before && e.after)) _applyStrokeDiff(e,'after'); // v65
     } else if(e.type==='stroke'){
       // 直後に有効な stroke_diff があれば再描画スキップ (重複作業回避)
       const next=timeline[i+1];
-      if(next && next.type==='keyframe' && next.label==='stroke_diff' && next.after){
+      if(next && next.type==='keyframe' && next.label==='stroke_diff' && (next.afterSnap||next.after)){ // v65
         continue;
       }
       _replayStroke(e);
@@ -3024,6 +3097,7 @@ function _restoreToPos(pos){
   scheduleDraw();if(openPanel==='layers'){renderLayers();debouncedUpdateThumbs();}
 }
 function undo(){
+  if(isReplaying)return; // v65
   if(undoBusy){showToast('処理中…');return;}
   if(timelinePos<=0){showToast('これ以上元に戻せません');return;}
 
@@ -3057,10 +3131,12 @@ function undo(){
   }
 
   // 低速パス: KF anchor まで遡って 1 論理ステップ手前まで前進再生
+  if(_anchorFor(p)<0){showToast('これ以上元に戻せません (大サイズは履歴に上限があります)');return;} // v65
   timelinePos=p;
   _restoreToPos(timelinePos);showToast('元に戻す');
 }
 function redo(){
+  if(isReplaying)return; // v65
   if(undoBusy){showToast('処理中…');return;}
   if(timelinePos>=timeline.length-1){showToast('やり直しはありません');return;}
 
@@ -3084,8 +3160,157 @@ function redo(){
   }
 
   // 低速パス: 次のエントリ位置まで前進再生
+  if(_anchorFor(p)<0){showToast('やり直せません (大サイズは履歴に上限があります)');return;} // v65
   timelinePos=p;
   _restoreToPos(timelinePos);showToast('やり直し');
+}
+
+// ── v65: 再生用ベース (縮小コピー) + scratch 再生 ─────────────────────
+// 方針: 再生は実キャンバスを触らず, 縮小した scratch レイヤー上でストロークを描き直して表示する.
+//   - 基準状態 replayBase: タイムライン開始時 (新規/読み込み/リサイズ) の各レイヤーを縮小して GPU に保持 (空なら保持なし)
+//   - 再生中は CW/CH/gLayers/strokeBuf を scratch サイズに差し替え, view.scale を割り戻して同じ画面領域に表示
+//   - 終了時にすべて元へ戻す (実レイヤーは一度も書き換えない). 履歴 (timeline) も変更しない.
+const REPLAY_MAX_DIM=2560;
+let replayBase=null,_needBase=true,_baseBlank=true,_scr=null,_scrDirty=false;
+function _keyframeAffordable(){return CW<=CHUNK_SIZE&&CH<=CHUNK_SIZE;} // 全面キーフレームは 1 チャンクに収まるサイズのみ
+function _ensureTimelineBase(){
+  // 大サイズは全面キーフレームを作らないが, timeline[0] を基準位置として空けておく (undo の位置計算のため)
+  if(_scr||timeline.length>0||_keyframeAffordable())return;
+  _tlPush({type:'keyframe',label:'base',snap:null});
+}
+function _anchorFor(pos){
+  for(let i=pos;i>=0;i--){const e=timeline[i];if(e&&e.type==='keyframe'&&e.label!=='stroke_diff'&&e.snap)return i;}
+  return -1;
+}
+function _resetTimeline(blank){
+  _disposeAllStrokeDiffSnapshots();
+  timeline=[];timelinePos=-1;_recStroke=null;_strokeCount=0;
+  _disposeReplayBase();_needBase=true;_baseBlank=!!blank;
+}
+function _disposeReplayBase(){
+  if(replayBase&&replayBase.layers){
+    for(const e of replayBase.layers){try{if(e.fbo)gl.deleteFramebuffer(e.fbo);if(e.tex)gl.deleteTexture(e.tex);}catch(_){}}
+  }
+  replayBase=null;
+}
+function _captureReplayBase(){
+  _needBase=false;
+  _disposeReplayBase();
+  const sc=Math.min(1,REPLAY_MAX_DIM/Math.max(CW,CH));
+  const w=Math.max(1,Math.round(CW*sc)),h=Math.max(1,Math.round(CH*sc));
+  const base={blank:_baseBlank,w,h,CW0:CW,CH0:CH,bg:bgColor,flip:flipState,layers:[]};
+  for(const l of gLayers){
+    const e={id:l.id,name:l.name,color:[...l.color],opacity:l.opacity,visible:l.visible,blend:l.blend,tex:null,fbo:null};
+    if(!_baseBlank){
+      e.tex=makeRGBATexture(w,h);e.fbo=makeFBO(e.tex);
+      for(const row of _chunkGrid(l))for(const c of row){
+        if(!c.fbo)continue;
+        // チャンク全体を縮小して scratch 座標へ (GL は下原点: 上端 oy → 下端側)
+        const dx0=Math.round(c.ox*w/CW),dx1=Math.round((c.ox+c.cw)*w/CW);
+        const dyT=Math.round(c.oy*h/CH),dyB=Math.round((c.oy+c.ch)*h/CH);
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER,c.fbo);
+        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,e.fbo);
+        gl.blitFramebuffer(0,0,c.cw,c.ch,dx0,h-dyB,dx1,h-dyT,gl.COLOR_BUFFER_BIT,gl.LINEAR);
+      }
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER,null);gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,null);
+    }
+    base.layers.push(e);
+  }
+  replayBase=base;
+}
+function _scratchEnter(){
+  if(!replayBase||replayBase.CW0!==CW||replayBase.CH0!==CH)return false;
+  cancelSel();
+  _scr={CW0:CW,CH0:CH,layers0:gLayers,active0:gActiveIdx,
+        view0:{x:view.x,y:view.y,scale:view.scale,rot:view.rot},bg0:bgColor,flip0:flipState,
+        eraser0:eraserOn,ink0:inkTransparent,rgba0:[...inkRGBA],tool0:activeTool};
+  gLayers=[];CW=replayBase.w;CH=replayBase.h;
+  view.scale=_scr.view0.scale*_scr.CW0/CW; // 縮小キャンバスが元と同じ画面領域を占めるように
+  _resizeStrokeBuf(); // scratch サイズの strokeBuf に作り直す
+  return true;
+}
+function _scratchReset(){
+  for(const l of gLayers)_deleteLayerGPU(l);
+  gLayers=[];
+  for(const b of replayBase.layers){
+    const l=addGLLayer(b.name,null);
+    l.id=b.id;l.color=[...b.color];l.opacity=b.opacity;l.visible=b.visible;l.blend=b.blend;
+    if(b.fbo){
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER,b.fbo);gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,l.fbo);
+      gl.blitFramebuffer(0,0,CW,CH,0,0,CW,CH,gl.COLOR_BUFFER_BIT,gl.NEAREST);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER,null);gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER,null);
+    }
+  }
+  gActiveIdx=0;
+  applyBg(replayBase.bg);flipState=replayBase.flip;syncFlipBtn();applyView();
+  _scrDirty=false;
+}
+function _scratchExit(){
+  if(!_scr)return;
+  for(const l of gLayers){try{_deleteLayerGPU(l);}catch(_){}}
+  const o=_scr;_scr=null;
+  CW=o.CW0;CH=o.CH0;gLayers=o.layers0;gActiveIdx=o.active0;
+  view.x=o.view0.x;view.y=o.view0.y;view.scale=o.view0.scale;view.rot=o.view0.rot;
+  applyBg(o.bg0);flipState=o.flip0;
+  eraserOn=o.eraser0;inkTransparent=o.ink0;inkRGBA=o.rgba0;activeTool=o.tool0;
+  _resizeStrokeBuf(); // 実サイズの strokeBuf に戻す
+  syncFlipBtn();applyView();renderLayers();scheduleDraw();
+  const eb=document.getElementById('erb'),ba=document.getElementById('badge');
+  if(eb)eb.classList.toggle('on',eraserOn);if(ba)ba.classList.toggle('show',eraserOn);
+}
+// キーフレーム (全面スナップ) を scratch の縮小サイズへ反映: マージ/変形/画像読み込みなど, 再生イベントを持たない操作の結果を取り込む
+function _scratchApplySnap(snap){
+  if(!snap||!snap.structure||!_scr)return;
+  const ids=new Set(snap.structure.map(x=>x.id));
+  for(let i=gLayers.length-1;i>=0;i--){if(!ids.has(gLayers[i].id)){_deleteLayerGPU(gLayers[i]);gLayers.splice(i,1);}}
+  for(const st of snap.structure){if(!gLayers.find(l=>l.id===st.id)){const nl=addGLLayer(st.name,null);nl.id=st.id;}}
+  const ordered=[];
+  for(const st of snap.structure){
+    const l=gLayers.find(x=>x.id===st.id);
+    if(l){l.name=st.name;l.color=[...st.color];l.opacity=st.opacity;l.visible=st.visible;l.blend=st.blend;ordered.push(l);}
+  }
+  gLayers=ordered;gActiveIdx=Math.min(snap.activeIdx||0,gLayers.length-1);
+  if(snap.bgColor)applyBg(snap.bgColor);
+  if(snap.layers)for(const sl of snap.layers){const l=gLayers.find(x=>x.id===sl.id);if(l)_scratchUploadScaled(l,sl.bits);}
+}
+function _scratchUploadScaled(l,bits){
+  const W0=_scr.CW0,H0=_scr.CH0;
+  if(!bits||bits.length!==W0*H0*4)return;
+  const src=_mkC(W0,H0),sctx=src.getContext('2d');
+  const img=new Uint8ClampedArray(W0*H0*4);
+  for(let row=0;row<H0;row++){const sr=H0-1-row;for(let col=0;col<W0;col++){
+    const si=(sr*W0+col)*4,di=(row*W0+col)*4,a=bits[si+3];
+    if(a){const k=255/a;img[di]=Math.min(255,bits[si]*k);img[di+1]=Math.min(255,bits[si+1]*k);img[di+2]=Math.min(255,bits[si+2]*k);img[di+3]=a;}
+  }}
+  sctx.putImageData(new ImageData(img,W0,H0),0,0);
+  const dst=_mkC(CW,CH),dctx=dst.getContext('2d');
+  dctx.imageSmoothingEnabled=true;dctx.imageSmoothingQuality='high';dctx.drawImage(src,0,0,CW,CH);
+  const d=dctx.getImageData(0,0,CW,CH).data;
+  const out=new Uint8Array(CW*CH*4);
+  for(let row=0;row<CH;row++){const sr=CH-1-row;for(let col=0;col<CW;col++){
+    const si=(row*CW+col)*4,di=(sr*CW+col)*4,a=d[si+3];
+    if(a){const k=a/255;out[di]=Math.round(d[si]*k);out[di+1]=Math.round(d[si+1]*k);out[di+2]=Math.round(d[si+2]*k);out[di+3]=a;}
+  }}
+  gl.bindTexture(gl.TEXTURE_2D,l.tex);gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,CW,CH,gl.RGBA,gl.UNSIGNED_BYTE,out);gl.bindTexture(gl.TEXTURE_2D,null);
+}
+// 1 イベントを scratch に適用 (履歴には記録しない. moveLayer 等の _rec は使わない)
+function _scratchApply(ev){
+  if(!ev)return;
+  switch(ev.type){
+    case 'stroke':_replayStroke(ev);_scrDirty=true;break;
+    case 'fill':_replayFill(ev);_scrDirty=true;break;
+    case 'layer_add':{const nl=addGLLayer(ev.name,null);nl.id=ev.id;nl.color=[...ev.color];nl.opacity=ev.opacity;nl.blend=ev.blend;nl.visible=ev.visible;_scrDirty=true;break;}
+    case 'layer_delete':{const li=gLayers.findIndex(l=>l.id===ev.layerId);if(li>=0&&gLayers.length>1){_deleteLayerGPU(gLayers[li]);gLayers.splice(li,1);gActiveIdx=Math.min(gActiveIdx,gLayers.length-1);}_scrDirty=true;break;}
+    case 'layer_move':{const f=ev.fromIdx,t=ev.toIdx;if(f>=0&&f<gLayers.length&&t>=0&&t<gLayers.length){const m=gLayers.splice(f,1)[0];gLayers.splice(t,0,m);}_scrDirty=true;break;}
+    case 'layer_prop':_replayLayerProp(ev);_scrDirty=true;break;
+    case 'bg_color':applyBg(ev.color);break;
+    case 'flip':flipState=ev.state;syncFlipBtn();applyView();break;
+    case 'keyframe':
+      // 先頭の初期状態 (基準と同じ) と 100 イベントごとの定期キーフレームは使わず, 操作由来 (label あり) のみ取り込む
+      if(ev.snap&&ev.label&&ev.label!=='stroke_diff'&&_scrDirty)_scratchApplySnap(ev.snap);
+      break;
+  }
+  if(segCount>0)flushBrushGPU();
 }
 
 // ── キャンバス再生システム ────────────────────────────────
@@ -3094,19 +3319,6 @@ let isReplaying=false,_replayPaused=false,_replayPos=0,_replayTimer=null;
 // 再生中はペン入力をブロック
 function replayBlocksPen(){return isReplaying;}
 
-// イベントをキャンバスに実行（レイヤー状態を正確に復元）
-function _execReplayEvent(ev){
-  if(ev.type==='keyframe'){
-    _restoreKeyframeSnap(ev.snap);
-    renderLayers();
-  } else {
-    _replayEvent(ev);
-    if(segCount>0)flushBrush();
-  }
-  scheduleDraw();
-  if(openPanel==='layers')renderLayers();
-}
-
 function _replayUpdateUI(){
   const total=timeline.length;
   const pct=total>0?Math.round(_replayPos/total*100):0;
@@ -3114,86 +3326,74 @@ function _replayUpdateUI(){
   document.getElementById('replay-cnt').textContent=_replayPos+' / '+total;
   document.getElementById('replay-playpause').textContent=_replayPaused?'▶':'⏸';
 }
-
-function _replayStep(){
-  if(!isReplaying||_replayPaused)return;
-  if(_replayPos>=timeline.length){
-    _replayFinish();return;
-  }
-  const spd=parseInt(document.getElementById('replay-spd').value)||4;
-  const batch=spd>=999?Math.ceil(timeline.length/60):1;
-  for(let b=0;b<batch&&_replayPos<timeline.length;b++){
-    _execReplayEvent(timeline[_replayPos]);
-    _replayPos++;
-  }
-  _replayUpdateUI();
-  const delay=spd>=999?0:Math.max(0,Math.round(250/spd));
-  _replayTimer=setTimeout(_replayStep,delay);
-}
-
-function _replayFinish(){
-  clearTimeout(_replayTimer);
+function _endReplayUI(){
   isReplaying=false;_replayPaused=false;
   document.getElementById('replay-bar').classList.remove('show');
   document.getElementById('tl-btn').textContent='PLAY';
-  
-  // 現在のtimelinePosに戻す
-  _restoreToPos(timelinePos);
+}
+function _replayAbort(err){
+  console.error('replay error',err);
+  clearTimeout(_replayTimer);_endReplayUI();
+  try{_scratchExit();}catch(e2){console.error(e2);}
+  showToast('再生エラー: '+(err&&err.message||err));
+}
+function _replayStep(){
+  if(!isReplaying||_replayPaused)return;
+  if(_replayPos>=timeline.length){_replayFinish();return;}
+  try{
+    const spd=parseInt(document.getElementById('replay-spd').value)||4;
+    const batch=spd>=999?Math.ceil(timeline.length/60):1;
+    for(let b=0;b<batch&&_replayPos<timeline.length;b++){
+      _scratchApply(timeline[_replayPos]);
+      _replayPos++;
+    }
+    scheduleDraw();_replayUpdateUI();
+    const delay=spd>=999?0:Math.max(0,Math.round(250/spd));
+    _replayTimer=setTimeout(_replayStep,delay);
+  }catch(err){_replayAbort(err);}
+}
+function _replayFinish(){
+  clearTimeout(_replayTimer);_endReplayUI();
+  try{_scratchExit();}catch(err){console.error(err);}
   showToast('再生完了');
 }
-
 function startCanvasReplay(){
   if(isReplaying){stopCanvasReplay();return;}
   if(timeline.length===0){showToast('記録がありません');return;}
-  // rev23: GPU snapshot で即時取得のため保留キュー処理は不要
-  isReplaying=true;_replayPaused=false;_replayPos=0;
-  document.getElementById('replay-bar').classList.add('show');
-  document.getElementById('tl-btn').textContent='STOP';
-  document.getElementById('replay-playpause').textContent='⏸';
-  // 最初のキーフレームで初期状態に戻す
-  const firstKF=timeline.find(e=>e.type==='keyframe');
-  if(firstKF)_restoreKeyframeSnap(firstKF.snap);
-  else{gLayers.forEach(l=>{gl.bindFramebuffer(gl.FRAMEBUFFER,l.fbo);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);gl.bindFramebuffer(gl.FRAMEBUFFER,null);});}
-  scheduleDraw();renderLayers();
-  _replayUpdateUI();
-  _replayStep();
+  if(!replayBase){showToast('再生できません (基準状態がありません)');return;}
+  try{
+    if(!_scratchEnter()){showToast('再生できません (キャンバスサイズが変わりました)');return;}
+    isReplaying=true;_replayPaused=false;_replayPos=0;
+    document.getElementById('replay-bar').classList.add('show');
+    document.getElementById('tl-btn').textContent='STOP';
+    document.getElementById('replay-playpause').textContent='⏸';
+    _scratchReset();
+    _replayUpdateUI();scheduleDraw();
+    _replayStep();
+  }catch(err){_replayAbort(err);}
 }
-
 function stopCanvasReplay(){
-  clearTimeout(_replayTimer);
-  isReplaying=false;_replayPaused=false;
-  document.getElementById('replay-bar').classList.remove('show');
-  document.getElementById('tl-btn').textContent='PLAY';
-  
-  _restoreToPos(timelinePos);
+  clearTimeout(_replayTimer);_endReplayUI();
+  try{_scratchExit();}catch(err){console.error(err);}
 }
-
 function pauseResumeReplay(){
   if(!isReplaying)return;
   _replayPaused=!_replayPaused;
   document.getElementById('replay-playpause').textContent=_replayPaused?'▶':'⏸';
   if(!_replayPaused)_replayStep();
 }
-
-// プログレスバーでスクラブ
+// プログレスバーでスクラブ: 基準状態から newPos まで一括で描き直す
 function replaySeek(ratio){
   if(!isReplaying)return;
   clearTimeout(_replayTimer);
-  const newPos=Math.round(Math.max(0,Math.min(1,ratio))*timeline.length);
-  // 最初のキーフレームから newPos まで巻き戻し
-  const firstKF=timeline.find(e=>e.type==='keyframe');
-  if(firstKF)_restoreKeyframeSnap(firstKF.snap);
-  _replayPos=0;
-  // 高速で newPos まで適用
-  for(let i=0;i<newPos&&i<timeline.length;i++){
-    const ev=timeline[i];
-    if(ev.type==='keyframe')_restoreKeyframeSnap(ev.snap);
-    else _replayEvent(ev);
-  }
-  if(segCount>0)flushBrushGPU();
-  _replayPos=newPos;
-  scheduleDraw();renderLayers();_replayUpdateUI();
-  if(!_replayPaused)_replayStep();
+  try{
+    const newPos=Math.round(Math.max(0,Math.min(1,ratio))*timeline.length);
+    _scratchReset();_replayPos=0;
+    for(let i=0;i<newPos&&i<timeline.length;i++)_scratchApply(timeline[i]);
+    _replayPos=newPos;
+    scheduleDraw();_replayUpdateUI();
+    if(!_replayPaused)_replayStep();
+  }catch(err){_replayAbort(err);}
 }
 
 
@@ -3341,6 +3541,246 @@ function _deleteLayerGPU(l){
   }
   l.tex=null;l.fbo=null;
 }
+// ===== v66: 全解像度ピクセル I/O (チャンク対応) =====
+// CPU 側の共通フォーマット: premultiplied RGBA8 / 上原点 (キャンバスと同じ向き) / w*h*4 bytes.
+// 4096² のチャンクをまたぐ読み書きを 1 か所に集約する. 旧実装は layer.fbo (= 最初のチャンク) を
+// キャンバス全面サイズで読み書きしていたため, 4096 を超えるキャンバスで壊れていた.
+function _makeChunkGrid(w,h){
+  const CS=CHUNK_SIZE,ncx=Math.ceil(w/CS),ncy=Math.ceil(h/CS),chunks=[];
+  for(let cy=0;cy<ncy;cy++){
+    const row=[];
+    for(let cx=0;cx<ncx;cx++){
+      const cw=Math.min(CS,w-cx*CS),ch=Math.min(CS,h-cy*CS);
+      if(cx===0&&cy===0){
+        const tex=makeR8Texture(cw,ch),fbo=makeFBO(tex);
+        gl.bindFramebuffer(gl.FRAMEBUFFER,fbo);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+        row.push({tex,fbo,cw,ch,ox:cx*CS,oy:cy*CS});
+      } else row.push({tex:null,fbo:null,cw,ch,ox:cx*CS,oy:cy*CS});
+    }
+    chunks.push(row);
+  }
+  return chunks;
+}
+function _installChunks(layer,chunks){
+  layer.chunks=chunks;layer.chunkRows=chunks.length;layer.chunkCols=chunks[0].length;
+  layer.tex=chunks[0][0].tex;layer.fbo=chunks[0][0].fbo;
+}
+function _newLayerObj(name,w,h){
+  const l={id:(Date.now()*1000+Math.random()*999)|0,name,color:[0,0,0],opacity:1,visible:true,blend:'normal'};
+  _installChunks(l,_makeChunkGrid(w,h));
+  return l;
+}
+// 矩形読み出し (x,y,w,h はキャンバス座標). 呼び出し側は帯 (数百行) 単位で使い, メモリを抑える.
+function layerReadRect(layer,x,y,w,h){
+  const out=new Uint8Array(w*h*4);
+  const grid=_chunkGrid(layer);
+  for(let ry=0;ry<grid.length;ry++)for(let rx=0;rx<grid[ry].length;rx++){
+    const c=grid[ry][rx];if(!c.fbo)continue;
+    const ix0=Math.max(x,c.ox),iy0=Math.max(y,c.oy),ix1=Math.min(x+w,c.ox+c.cw),iy1=Math.min(y+h,c.oy+c.ch);
+    if(ix0>=ix1||iy0>=iy1)continue;
+    const iw=ix1-ix0,ih=iy1-iy0,lx=ix0-c.ox,ly=iy0-c.oy,glY=c.ch-ly-ih;
+    const buf=new Uint8Array(iw*ih*4);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER,c.fbo);
+    gl.readPixels(lx,glY,iw,ih,gl.RGBA,gl.UNSIGNED_BYTE,buf);
+    for(let r=0;r<ih;r++){ // GL 行 r (下から) = キャンバス行 iy1-1-r
+      const dstRow=(iy1-1-r)-y;
+      out.set(buf.subarray(r*iw*4,(r+1)*iw*4),(dstRow*w+(ix0-x))*4);
+    }
+  }
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER,null);
+  return out;
+}
+// 矩形書き込み (置き換え). 完全に透明で未実体化のチャンクは作らない (スパース維持).
+function layerWriteRect(layer,x,y,w,h,data){
+  const grid=_chunkGrid(layer);
+  for(let ry=0;ry<grid.length;ry++)for(let rx=0;rx<grid[ry].length;rx++){
+    let c=grid[ry][rx];
+    const ix0=Math.max(x,c.ox),iy0=Math.max(y,c.oy),ix1=Math.min(x+w,c.ox+c.cw),iy1=Math.min(y+h,c.oy+c.ch);
+    if(ix0>=ix1||iy0>=iy1)continue;
+    const iw=ix1-ix0,ih=iy1-iy0,buf=new Uint8Array(iw*ih*4);
+    for(let r=0;r<ih;r++){
+      const srcRow=(iy1-1-r)-y,so=(srcRow*w+(ix0-x))*4;
+      buf.set(data.subarray(so,so+iw*4),r*iw*4);
+    }
+    if(!c.fbo){
+      let any=false;for(let i=3;i<buf.length;i+=4){if(buf[i]){any=true;break;}}
+      if(!any)continue;
+      c=_ensureChunk(layer,rx,ry);if(!c||!c.tex)continue;
+    }
+    const lx=ix0-c.ox,ly=iy0-c.oy,glY=c.ch-ly-ih;
+    gl.bindTexture(gl.TEXTURE_2D,c.tex);
+    gl.texSubImage2D(gl.TEXTURE_2D,0,lx,glY,iw,ih,gl.RGBA,gl.UNSIGNED_BYTE,buf);
+    gl.bindTexture(gl.TEXTURE_2D,null);
+  }
+}
+// ----- GPU 変換 (拡大縮小 / 回転 / 画像配置) -----
+// A=[a00,a01,a10,a11], b=[bx,by]: dst→src. 各 src チャンクが覆う dst 画素 (画素中心が入るもの) を
+// 宛先チャンクごとに分割して返す. 軸平行な変換 (拡大縮小・90° 回転・平行移動) では原像が矩形になる.
+function _planXform(srcChunks,dstW,dstH,A,b,dstCS){
+  const [a00,a01,a10,a11]=A,det=a00*a11-a01*a10;
+  const i00=a11/det,i01=-a01/det,i10=-a10/det,i11=a00/det;
+  const passes=[];
+  for(const sc of srcChunks){
+    let dx0=Infinity,dx1=-Infinity,dy0=Infinity,dy1=-Infinity;
+    for(const sx of [sc.ox,sc.ox+sc.cw])for(const sy of [sc.oy,sc.oy+sc.ch]){
+      const px=sx-b[0],py=sy-b[1],X=i00*px+i01*py,Y=i10*px+i11*py;
+      if(X<dx0)dx0=X;if(X>dx1)dx1=X;if(Y<dy0)dy0=Y;if(Y>dy1)dy1=Y;
+    }
+    const E=1e-9;
+    const x0=Math.max(0,Math.ceil(dx0-0.5-E)),x1=Math.min(dstW,Math.ceil(dx1-0.5-E));
+    const y0=Math.max(0,Math.ceil(dy0-0.5-E)),y1=Math.min(dstH,Math.ceil(dy1-0.5-E));
+    if(x0>=x1||y0>=y1)continue;
+    for(let ry=Math.floor(y0/dstCS);ry<=Math.floor((y1-1)/dstCS);ry++)
+      for(let rx=Math.floor(x0/dstCS);rx<=Math.floor((x1-1)/dstCS);rx++){
+        const cx0=Math.max(x0,rx*dstCS),cx1=Math.min(x1,(rx+1)*dstCS);
+        const cy0=Math.max(y0,ry*dstCS),cy1=Math.min(y1,(ry+1)*dstCS);
+        if(cx0<cx1&&cy0<cy1)passes.push({sc,rx,ry,x0:cx0,y0:cy0,x1:cx1,y1:cy1});
+      }
+  }
+  return passes;
+}
+function _xfRun(srcChunks,dstChunks,dstW,dstH,dstCS,A,b,ensureDst){
+  if(!PROG.xf)throw new Error('変換シェーダーを初期化できませんでした (この環境では使えません)');
+  const passes=_planXform(srcChunks,dstW,dstH,A,b,dstCS);
+  const scx=Math.hypot(A[0],A[2]),scy=Math.hypot(A[1],A[3]);
+  const taps=Math.max(1,Math.min(8,Math.ceil(Math.max(scx,scy)-1e-6)));
+  gl.disable(gl.BLEND);gl.useProgram(PROG.xf);
+  gl.uniformMatrix2fv(ul(PROG.xf,'u_A'),false,[A[0],A[2],A[1],A[3]]); // GLSL は列優先
+  gl.uniform2f(ul(PROG.xf,'u_b'),b[0],b[1]);
+  gl.uniform1i(ul(PROG.xf,'u_taps'),taps);gl.uniform1i(ul(PROG.xf,'u_src'),0);
+  gl.bindVertexArray(quadVAO);
+  for(const ps of passes){
+    const dc=ensureDst(ps.rx,ps.ry);if(!dc||!dc.fbo)continue;
+    gl.bindFramebuffer(gl.FRAMEBUFFER,dc.fbo);
+    gl.viewport(ps.x0-dc.ox,dc.ch-(ps.y1-dc.oy),ps.x1-ps.x0,ps.y1-ps.y0);
+    gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,ps.sc.tex);
+    gl.uniform2f(ul(PROG.xf,'u_dstOrigin'),dc.ox,dc.oy);gl.uniform1f(ul(PROG.xf,'u_dstH'),dc.ch);
+    gl.uniform2f(ul(PROG.xf,'u_srcOrigin'),ps.sc.ox,ps.sc.oy);gl.uniform2f(ul(PROG.xf,'u_srcSize'),ps.sc.cw,ps.sc.ch);
+    gl.uniform1i(ul(PROG.xf,'u_topDown'),ps.sc.topDown?1:0);
+    gl.drawArrays(gl.TRIANGLES,0,6);
+  }
+  gl.bindVertexArray(null);gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+  return passes.length;
+}
+function _ensureGridChunk(chunks,rx,ry){
+  const c=chunks[ry]&&chunks[ry][rx];if(!c)return null;
+  if(c.tex)return c;
+  try{
+    c.tex=makeR8Texture(c.cw,c.ch);c.fbo=makeFBO(c.tex);
+    gl.bindFramebuffer(gl.FRAMEBUFFER,c.fbo);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+  }catch(e){c.tex=null;c.fbo=null;}
+  return c;
+}
+// レイヤー 1 枚を新しいサイズ/向きへ変換して置き換える (CPU へ読み出さない. 旧サイズ・新サイズとも全解像度).
+function _transformLayer(layer,newW,newH,A,b){
+  const src=[];for(const row of _chunkGrid(layer))for(const c of row)if(c.fbo&&c.tex)src.push(c);
+  const chunks=_makeChunkGrid(newW,newH);
+  _xfRun(src,chunks,newW,newH,CHUNK_SIZE,A,b,(rx,ry)=>_ensureGridChunk(chunks,rx,ry));
+  _deleteLayerGPU(layer);
+  _installChunks(layer,chunks);
+}
+function resizeCanvasTo(w,h){
+  if(isReplaying){showToast('再生中は使えません');return;}
+  const oldCW=CW,oldCH=CH;
+  cancelSel();showToast('変換中…');
+  const A=[oldCW/w,0,0,oldCH/h],b=[0,0];
+  for(const l of gLayers)_transformLayer(l,w,h,A,b);
+  CW=w;CH=h;
+  _disposeAllStrokeDiffSnapshots();_resetTimeline(false);_resizeStrokeBuf();
+  // 下絵 (参照画像) もキャンバスに追従させる
+  refTransform.cx*=w/oldCW;refTransform.cy*=h/oldCH;refTransform.scale*=w/oldCW;
+  // 画面上の見た目 (位置・大きさ・反転) は変えない: 表示倍率を割り戻す
+  view.scale*=oldCW/w;applyView();
+  renderLayers();scheduleDraw();
+  document.getElementById('sz-cur').textContent=CW+'×'+CH;
+  document.querySelectorAll('.sz-opt').forEach(o=>o.classList.toggle('cur',+o.dataset.w===CW&&+o.dataset.h===CH));
+  szPanel.classList.remove('open');
+  setTimeout(()=>{lastCaptureTime=0;captureNow('canvas_resize');showToast(`${CW}×${CH} に変換完了`);},0);
+}
+// ----- 画像読み込み (新規レイヤーへ. 透過を保持, 全解像度) -----
+async function importImageAsLayer(file){
+  if(isReplaying){showToast('再生中は使えません');return;}
+  if(gLayers.length>=12){showToast('レイヤーは最大12枚まで');return;}
+  showToast('画像を読み込み中…');
+  let bmp;
+  try{bmp=await createImageBitmap(file,{premultiplyAlpha:'premultiply'});}
+  catch(e){
+    bmp=await new Promise((res,rej)=>{const url=URL.createObjectURL(file),im=new Image();
+      im.onload=()=>{URL.revokeObjectURL(url);res(im);};im.onerror=()=>{URL.revokeObjectURL(url);rej(new Error('画像を読み込めません'));};im.src=url;});
+  }
+  let iw=bmp.width||bmp.naturalWidth,ih=bmp.height||bmp.naturalHeight,srcObj=bmp;
+  if(iw>GPU_MAX_TEX_SIZE||ih>GPU_MAX_TEX_SIZE){ // テクスチャ上限を超える画像は縮小して取り込む
+    const k=Math.min(GPU_MAX_TEX_SIZE/iw,GPU_MAX_TEX_SIZE/ih);
+    const cv=_mkC(Math.floor(iw*k),Math.floor(ih*k));cv.getContext('2d').drawImage(bmp,0,0,cv.width,cv.height);
+    srcObj=cv;iw=cv.width;ih=cv.height;
+  }
+  const tex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,tex);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,true);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,gl.RGBA,gl.UNSIGNED_BYTE,srcObj);
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,false);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+  gl.bindTexture(gl.TEXTURE_2D,null);
+  if(bmp.close)try{bmp.close();}catch(_){}
+  const nl=addGLLayer('画像 '+gLayers.length,null);
+  // キャンバスに収まる最大サイズで中央に配置 (従来どおり contain)
+  const sc=Math.min(CW/iw,CH/ih),ox=(CW-iw*sc)/2,oy=(CH-ih*sc)/2;
+  const A=[1/sc,0,0,1/sc],b=[-ox/sc,-oy/sc];
+  _xfRun([{tex,ox:0,oy:0,cw:iw,ch:ih,topDown:true}],nl.chunks,CW,CH,CHUNK_SIZE,A,b,(rx,ry)=>_ensureChunk(nl,rx,ry));
+  gl.deleteTexture(tex);
+  _rec({type:'layer_add',id:nl.id,name:nl.name,color:[...nl.color],opacity:nl.opacity,visible:nl.visible,blend:nl.blend,layerName:nl.name});
+  renderLayers();scheduleDraw();
+  setTimeout(()=>{lastCaptureTime=0;captureNow('image_import');},0);
+  showToast('画像を新しいレイヤーに読み込みました');
+}
+// ----- 縮小描画 (サムネイル用): 縮小率 8 倍以下の段階に分けてボックスフィルタで縮小 -----
+function _renderLayerSmall(layer,w,h){
+  const src=[];for(const row of _chunkGrid(layer))for(const c of row)if(c.fbo&&c.tex)src.push(c);
+  let cur=src,curW=CW,curH=CH;const temps=[];
+  const mk=(tw,th)=>{const tex=makeRGBATexture(tw,th),fbo=makeFBO(tex);return {tex,fbo,ox:0,oy:0,cw:tw,ch:th};};
+  let t=null;
+  for(let guard=0;guard<6;guard++){
+    const r=Math.max(curW/w,curH/h);
+    const nw=r>8?Math.max(w,Math.ceil(curW/8)):w,nh=r>8?Math.max(h,Math.ceil(curH/8)):h;
+    t=mk(nw,nh);temps.push(t);
+    _xfRun(cur,[[t]],nw,nh,1<<30,[curW/nw,0,0,curH/nh],[0,0],()=>t);
+    cur=[t];curW=nw;curH=nh;
+    if(nw===w&&nh===h)break;
+  }
+  for(const x of temps)if(x!==t){gl.deleteFramebuffer(x.fbo);gl.deleteTexture(x.tex);}
+  return t;
+}
+function _disposeSmall(t){if(!t)return;try{gl.deleteFramebuffer(t.fbo);gl.deleteTexture(t.tex);}catch(_){}}
+// 縮小済みレイヤー群を合成して JPEG 用の canvas を返す (サムネイル用. 白背景)
+function _compositeSmall(items,tw,th){
+  const mk=()=>{const tex=makeRGBATexture(tw,th);return {tex,fbo:makeFBO(tex)};};
+  let src=mk(),dst=mk(),first=true;
+  gl.disable(gl.BLEND);gl.useProgram(PROG.comp);
+  for(const L of items){
+    gl.bindFramebuffer(gl.FRAMEBUFFER,dst.fbo);gl.viewport(0,0,tw,th);
+    const u=_compU;
+    gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,L.tex);gl.uniform1i(u.layer,0);
+    gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,first?L.tex:src.tex);gl.uniform1i(u.base,1);
+    gl.uniform1f(u.opacity,L.opacity);gl.uniform1i(u.blend,{normal:0,multiply:1,overlay:2}[L.blend]||0);
+    gl.uniform1i(u.first,first?1:0);gl.uniform3f(u.bg,1,1,1);
+    gl.uniform2f(u.screen,tw,th);gl.uniform2f(u.canvas,tw,th);gl.uniform2f(u.vxy,0,0);gl.uniform1f(u.vscale,1);gl.uniform1i(u.flip,0);gl.uniform1f(u.vrot,0);
+    gl.uniform2f(ul(PROG.comp,'u_chunkOffset'),0,0);gl.uniform2f(ul(PROG.comp,'u_chunkSize'),tw,th);
+    gl.bindVertexArray(quadVAO);gl.drawArrays(gl.TRIANGLES,0,6);gl.bindVertexArray(null);
+    [src,dst]=[dst,src];first=false;
+  }
+  const cv=document.createElement('canvas');cv.width=tw;cv.height=th;
+  const ctx=cv.getContext('2d');ctx.fillStyle='#ffffff';ctx.fillRect(0,0,tw,th);
+  if(!first){
+    const px=new Uint8Array(tw*th*4);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER,src.fbo);gl.readPixels(0,0,tw,th,gl.RGBA,gl.UNSIGNED_BYTE,px);gl.bindFramebuffer(gl.READ_FRAMEBUFFER,null);
+    const img=new Uint8ClampedArray(tw*th*4);
+    for(let row=0;row<th;row++){const sr=th-1-row;for(let col=0;col<tw;col++){const si=(sr*tw+col)*4,di=(row*tw+col)*4;img[di]=px[si];img[di+1]=px[si+1];img[di+2]=px[si+2];img[di+3]=255;}}
+    ctx.putImageData(new ImageData(img,tw,th),0,0);
+  }
+  for(const x of [src,dst]){gl.deleteFramebuffer(x.fbo);gl.deleteTexture(x.tex);}
+  gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+  return cv;
+}
 function recolorLayer(layer,hexColor){
   const col=hexToRGB01(hexColor);layer.color=col;
   _rec({type:'layer_prop',layerId:layer.id,color:col});
@@ -3361,7 +3801,8 @@ function saveState(){
     try{localStorage.setItem(LS_KEY,JSON.stringify({
       tools:{pen:{...TOOLS.pen,pts:TOOLS.pen.pts},marker:{...TOOLS.marker,pts:TOOLS.marker.pts},eraser:{...TOOLS.eraser,pts:TOOLS.eraser.pts}},
       activeTool,eraserOn,erbMode,eSize,bgColor,pressureSensitivity,
-      view:{x:view.x,y:view.y,scale:view.scale,rot:view.rot},
+      view:(_scr?_scr.view0:{x:view.x,y:view.y,scale:view.scale,rot:view.rot}), // v65: 再生中は退避した実 view を保存
+      
       flipState,inkTransparent,rulerMode,
       subPalettePos:spPos,subPaletteMin:spMinimized,subSlots:spSlots,subActiveSlot:spActiveSlot
     }));}catch(e){}
@@ -3419,30 +3860,25 @@ function ensureThumbFBO(){if(thumbTex)return;thumbTex=makeRGBATexture(TSIZE,TSIZ
 function debouncedUpdateThumbs(){
   clearTimeout(thumbsDebounceTimer);
   thumbsDebounceTimer=setTimeout(()=>{
-    if(!gl||openPanel!=='layers')return;ensureThumbFBO();
+    if(!gl||openPanel!=='layers')return;
+    // v66: 全チャンクを縮小描画 (旧版は最初のチャンクだけを描いていた)
+    const ts=Math.min(TSIZE/CW,TSIZE/CH),tw=Math.max(1,Math.round(CW*ts)),th=Math.max(1,Math.round(CH*ts));
     gLayers.forEach(l=>{
       const el=document.getElementById('th-'+l.id);if(!el)return;
-      gl.bindFramebuffer(gl.FRAMEBUFFER,thumbFBO);gl.viewport(0,0,TSIZE,TSIZE);gl.disable(gl.BLEND);
-      gl.useProgram(PROG.comp);
-      gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,l.tex);gl.uniform1i(ul(PROG.comp,'u_layer'),0);
-      gl.uniform1f(ul(PROG.comp,'u_opacity'),1.0);gl.uniform1i(ul(PROG.comp,'u_blend'),0);
-      gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,l.tex);gl.uniform1i(ul(PROG.comp,'u_base'),1);
-      gl.uniform1i(ul(PROG.comp,'u_first'),1);gl.uniform3fv(ul(PROG.comp,'u_bg'),bgRGB);
-      const ts=Math.min(TSIZE/CW,TSIZE/CH),ox=(TSIZE-CW*ts)/2,oy=(TSIZE-CH*ts)/2;
-      gl.uniform2f(ul(PROG.comp,'u_screen'),TSIZE,TSIZE);gl.uniform2f(ul(PROG.comp,'u_canvas'),CW,CH);
-      gl.uniform2f(ul(PROG.comp,'u_vxy'),ox,oy);gl.uniform1f(ul(PROG.comp,'u_vscale'),ts);
-      gl.uniform1i(ul(PROG.comp,'u_flip'),0);gl.uniform1f(ul(PROG.comp,'u_vrot'),0);
-      // Phase 4b: チャンクオフセット/サイズを正しく設定 (chunk[0][0] = 全面)
-      gl.uniform2f(ul(PROG.comp,'u_chunkOffset'),0,0);
-      gl.uniform2f(ul(PROG.comp,'u_chunkSize'),l.chunks?l.chunks[0][0].cw:CW,l.chunks?l.chunks[0][0].ch:CH);
-      gl.bindVertexArray(quadVAO);gl.drawArrays(gl.TRIANGLES,0,6);gl.bindVertexArray(null);
-      gl.bindFramebuffer(gl.FRAMEBUFFER,null);
-      const small=new Uint8Array(TSIZE*TSIZE*4);
-      gl.bindFramebuffer(gl.READ_FRAMEBUFFER,thumbFBO);gl.readPixels(0,0,TSIZE,TSIZE,gl.RGBA,gl.UNSIGNED_BYTE,small);gl.bindFramebuffer(gl.READ_FRAMEBUFFER,null);
+      const t=_renderLayerSmall(l,tw,th);
+      const px=new Uint8Array(tw*th*4);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER,t.fbo);gl.readPixels(0,0,tw,th,gl.RGBA,gl.UNSIGNED_BYTE,px);gl.bindFramebuffer(gl.READ_FRAMEBUFFER,null);
+      _disposeSmall(t);
+      const img=new Uint8ClampedArray(tw*th*4);
+      for(let row=0;row<th;row++){
+        const sr=th-1-row;
+        for(let col=0;col<tw;col++){
+          const si=(sr*tw+col)*4,di=(row*tw+col)*4,inv=255-px[si+3]; // 乗算済みアルファ → 白背景に合成
+          img[di]=Math.min(255,px[si]+inv);img[di+1]=Math.min(255,px[si+1]+inv);img[di+2]=Math.min(255,px[si+2]+inv);img[di+3]=255;
+        }
+      }
       const ctx=el.getContext('2d');ctx.fillStyle='#fff';ctx.fillRect(0,0,TSIZE,TSIZE);
-      const flipped=new Uint8Array(TSIZE*TSIZE*4);
-      for(let row=0;row<TSIZE;row++){const s=(TSIZE-1-row)*TSIZE*4;flipped.set(small.subarray(s,s+TSIZE*4),row*TSIZE*4);}
-      ctx.putImageData(new ImageData(new Uint8ClampedArray(flipped.buffer),TSIZE,TSIZE),0,0);
+      ctx.putImageData(new ImageData(img,tw,th),Math.floor((TSIZE-tw)/2),Math.floor((TSIZE-th)/2));
     });
   },1200);
 }
@@ -4544,7 +4980,7 @@ document.getElementById('reset-view-btn').addEventListener('pointerdown',e=>{e.p
 function doNewCanvas(){
   _disposeAllStrokeDiffSnapshots();
   gLayers.forEach(l=>_deleteLayerGPU(l));gLayers=[];
-  timeline=[];timelinePos=-1;_recStroke=null;_strokeCount=0;
+  _resetTimeline(true); // v65: 新規キャンバス = 空の基準状態
   _resizeStrokeBuf(); // v21 rev5: 安全のため一時状態をリセット
   addGLLayer('レイヤー 1','#000000');fitView();setTimeout(captureNow,0);renderLayers();
   document.getElementById('sz-cur').textContent=CW+'×'+CH;showToast('新規キャンバス');
@@ -4739,78 +5175,10 @@ document.getElementById('btn-addlayer').addEventListener('pointerdown',e=>{
 const szBtn=document.getElementById('sz-btn'),szPanel=document.getElementById('sz-panel'),szConfirm=document.getElementById('sz-confirm');
 szBtn.addEventListener('pointerdown',e=>{e.preventDefault();e.stopPropagation();szPanel.classList.toggle('open');szConfirm.style.display='none';pendingSize=null;});
 document.querySelectorAll('.sz-opt').forEach(opt=>{opt.addEventListener('pointerdown',e=>{e.preventDefault();e.stopPropagation();const w=+opt.dataset.w,h=+opt.dataset.h;if(w===CW&&h===CH){showToast('現在と同じサイズです');return;}pendingSize={w,h};document.querySelectorAll('.sz-opt').forEach(o=>o.classList.remove('cur'));opt.classList.add('cur');szConfirm.style.display='block';});});
-szConfirm.addEventListener('pointerdown',async e=>{
+szConfirm.addEventListener('pointerdown',e=>{
   e.preventDefault();e.stopPropagation();if(!pendingSize)return;
-  const oldCW=CW,oldCH=CH,{w,h}=pendingSize;showToast('変換中…');
-  const scaledLayers=[];
-  for(const l of gLayers){
-    const r8old=new Uint8Array(oldCW*oldCH*4);
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER,l.fbo);gl.readPixels(0,0,oldCW,oldCH,gl.RGBA,gl.UNSIGNED_BYTE,r8old);gl.bindFramebuffer(gl.READ_FRAMEBUFFER,null);
-    const srcC=_mkC(oldCW,oldCH);const srcCtx=srcC.getContext('2d');
-    // RGBA: テクスチャを正しくY反転してCanvas2Dに転送
-    const rgba=new Uint8ClampedArray(oldCW*oldCH*4);
-    for(let row=0;row<oldCH;row++){const fr=oldCH-1-row;for(let col=0;col<oldCW;col++){const oi=(row*oldCW+col)*4,si=(fr*oldCW+col)*4;rgba[oi]=r8old[si];rgba[oi+1]=r8old[si+1];rgba[oi+2]=r8old[si+2];rgba[oi+3]=r8old[si+3];}}
-    srcCtx.putImageData(new ImageData(new Uint8ClampedArray(rgba.buffer),oldCW,oldCH),0,0);
-    const dstC=_mkC(w,h);const dstCtx=dstC.getContext('2d');
-    dstCtx.imageSmoothingEnabled=true;dstCtx.drawImage(srcC,0,0,w,h);
-    const di=dstCtx.getImageData(0,0,w,h);const r8new=new Uint8Array(w*h*4);
-    for(let row=0;row<h;row++){const fr=h-1-row;for(let col=0;col<w;col++){const oi=(fr*w+col)*4,si=(row*w+col)*4;r8new[oi]=di.data[si];r8new[oi+1]=di.data[si+1];r8new[oi+2]=di.data[si+2];r8new[oi+3]=di.data[si+3];}}
-    scaledLayers.push({ref:l,r8new});await new Promise(r=>setTimeout(r,0));
-  }
-  CW=w;CH=h;
-  // rev23: 座標系変更で既存 snapshot は無効. timeline クリア前に GPU 解放.
-  _disposeAllStrokeDiffSnapshots();
-  timeline=[];timelinePos=-1;_recStroke=null;_strokeCount=0;
-  // v21 rev5: 一括ヘルパー経由に統一 (旧コードは strokeBuf のみ再作成していたが
-  // shadow FBO も破棄が必要で, _resizeStrokeBuf が両方を面倒見る)
-  _resizeStrokeBuf();
-  // テクスチャ確保（Phase 4b: チャンク対応 + sparse allocation）
-  const CS=CHUNK_SIZE;
-  for(const{ref,r8new}of scaledLayers){
-    // 旧チャンクを全て解放
-    _deleteLayerGPU(ref);
-    // 新チャンクグリッドを構築
-    const ncx=Math.ceil(CW/CS),ncy=Math.ceil(CH/CS);
-    const chunks=[];
-    for(let cy=0;cy<ncy;cy++){
-      const row=[];
-      for(let cx=0;cx<ncx;cx++){
-        const cw=Math.min(CS,CW-cx*CS),ch=Math.min(CS,CH-cy*CS);
-        const ox=cx*CS,oy=cy*CS;
-        // チャンクに非透明ピクセルがあるか簡易チェック (4行おきにサンプル)
-        let hasData=false;
-        for(let y=0;y<ch&&!hasData;y+=4){
-          const srcRow=oy+y;
-          for(let x=0;x<cw&&!hasData;x+=4){
-            if(r8new[((srcRow)*CW+(ox+x))*4+3]>0)hasData=true;
-          }
-        }
-        if(hasData||(cx===0&&cy===0)){
-          try{
-            const tex=makeR8Texture(cw,ch),fbo=makeFBO(tex);
-            gl.bindFramebuffer(gl.FRAMEBUFFER,fbo);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);gl.bindFramebuffer(gl.FRAMEBUFFER,null);
-            const chunk_r8=new Uint8Array(cw*ch*4);
-            for(let y=0;y<ch;y++){
-              const srcOff=(((oy+y))*CW+ox)*4;
-              chunk_r8.set(r8new.subarray(srcOff,srcOff+cw*4),y*cw*4);
-            }
-            gl.bindTexture(gl.TEXTURE_2D,tex);
-            gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,cw,ch,gl.RGBA,gl.UNSIGNED_BYTE,chunk_r8);
-            gl.bindTexture(gl.TEXTURE_2D,null);
-            row.push({tex,fbo,cw,ch,ox,oy});
-          }catch(e){row.push({tex:null,fbo:null,cw,ch,ox,oy});}
-        } else {
-          row.push({tex:null,fbo:null,cw,ch,ox,oy});
-        }
-      }
-      chunks.push(row);
-    }
-    ref.chunks=chunks;ref.chunkCols=ncx;ref.chunkRows=ncy;
-    ref.tex=chunks[0][0].tex;ref.fbo=chunks[0][0].fbo;
-  }
-  resetView();renderLayers();
-  document.getElementById('sz-cur').textContent=CW+'×'+CH;szPanel.classList.remove('open');
-  setTimeout(()=>{lastCaptureTime=0;captureNow('canvas_resize');showToast(`${CW}×${CH} に変換完了`);},0);
+  const {w,h}=pendingSize;pendingSize=null;
+  try{resizeCanvasTo(w,h);}catch(err){console.error(err);showToast('サイズ変更エラー: '+err.message);}
 });
 
 let ttmr;
@@ -4826,23 +5194,8 @@ document.getElementById('file-input').addEventListener('change',function(){
   const name=file.name.toLowerCase();
   if(name.endsWith('.psd')){loadPSDFile(file);return;}
   if(name.endsWith('.bpf')){loadBPFFile(file);return;}
-  // 画像ファイル（PNG/JPEG/GIF等）→ 輝度閾値で2値化して読み込み
-  const reader=new FileReader();
-  reader.onload=ev=>{const img=new Image();img.onload=()=>{
-    const l=gLayers[gActiveIdx];if(!l)return;
-    const scale=Math.min(CW/img.width,CH/img.height),sw=Math.round(img.width*scale),sh=Math.round(img.height*scale),ox=Math.round((CW-sw)/2),oy=Math.round((CH-sh)/2);
-    const tc=_mkC(CW,CH);const tctx=tc.getContext('2d');
-    tctx.fillStyle='#ffffff';tctx.fillRect(0,0,CW,CH);
-    tctx.drawImage(img,ox,oy,sw,sh);
-    // RGBA: フルカラーで読み込み（Y軸反転）
-    const id=tctx.getImageData(0,0,CW,CH);const rgba=new Uint8Array(CW*CH*4);
-    for(let row=0;row<CH;row++){const fboRow=CH-1-row;for(let col=0;col<CW;col++){
-      const si=(row*CW+col)*4,di=(fboRow*CW+col)*4;
-      rgba[di]=id.data[si];rgba[di+1]=id.data[si+1];rgba[di+2]=id.data[si+2];rgba[di+3]=id.data[si+3];
-    }}
-    gl.bindTexture(gl.TEXTURE_2D,l.tex);gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,CW,CH,gl.RGBA,gl.UNSIGNED_BYTE,rgba);gl.bindTexture(gl.TEXTURE_2D,null);
-    scheduleDraw();setTimeout(captureNow,0);showToast('画像を読み込みました');
-  };img.src=ev.target.result;};reader.readAsDataURL(file);
+  // v66: 画像 (PNG/JPEG/GIF 等) は新しいレイヤーとして読み込む (透過を保持, 既存レイヤーは上書きしない)
+  importImageAsLayer(file).catch(err=>{console.error(err);showToast('画像読み込み失敗: '+err.message);});
 });
 
 // ── PNG書き出し（全レイヤー統合・背景色適用） ─────────────
@@ -4853,49 +5206,14 @@ document.getElementById('export-btn').addEventListener('pointerdown',e=>{
   const fn=reiwaFn();document.getElementById('sv-fn').placeholder=fn;document.getElementById('sv-psd-fn').placeholder=fn;
 });
 document.getElementById('sv-go').addEventListener('pointerdown',async e=>{
-  e.preventDefault();e.stopPropagation();svPanel.classList.remove('open');showToast('PNG書き出し中…');
-  // 全レイヤーをCanvas2Dで合成
-  const outC=_mkC(CW,CH);const outCtx=outC.getContext('2d');
-  // 背景色を塗る
-  outCtx.fillStyle='#ffffff';outCtx.fillRect(0,0,CW,CH); // bg always white for export
-  // 各レイヤーをボトムアップで合成
-  for(const l of gLayers){
-    if(!l.visible)continue;
-    const r8=new Uint8Array(CW*CH*4);
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER,l.fbo);gl.readPixels(0,0,CW,CH,gl.RGBA,gl.UNSIGNED_BYTE,r8);gl.bindFramebuffer(gl.READ_FRAMEBUFFER,null);
-    // v21 fix: 旧BinaryPaint 1bit 量子化コードを撤去. RGBA8 を正しく読み un-premultiply してCanvas2D に渡す.
-    // レイヤー FBO はブラシシェーダー出力の pre-multiplied alpha で保存されている (rgb*a, a).
-    // Canvas2D の putImageData は straight alpha を期待するため un-premult が必要.
-    // Y 反転は WebGL (y=0 下) ↔ Canvas2D (y=0 上) の座標系差分.
-    const rgba=new Uint8ClampedArray(CW*CH*4);
-    for(let row=0;row<CH;row++){
-      const srcRow=CH-1-row;
-      for(let col=0;col<CW;col++){
-        const si=(srcRow*CW+col)*4, di=(row*CW+col)*4;
-        const pa=r8[si+3];
-        if(pa===0){
-          rgba[di]=0;rgba[di+1]=0;rgba[di+2]=0;rgba[di+3]=0;
-        } else {
-          const a=pa/255;
-          rgba[di  ]=Math.min(255,Math.round(r8[si  ]/a));
-          rgba[di+1]=Math.min(255,Math.round(r8[si+1]/a));
-          rgba[di+2]=Math.min(255,Math.round(r8[si+2]/a));
-          rgba[di+3]=pa;
-        }
-      }
-    }
-    const lc=_mkC(CW,CH);const lctx=lc.getContext('2d');
-    lctx.putImageData(new ImageData(rgba,CW,CH),0,0);
-    outCtx.globalAlpha=l.opacity??1; // レイヤー不透明度を合成時に適用
-    outCtx.globalCompositeOperation={normal:'source-over',multiply:'multiply',overlay:'overlay'}[l.blend]||'source-over';
-    outCtx.drawImage(lc,0,0);
-    await new Promise(r=>setTimeout(r,0));
-  }
-  outCtx.globalAlpha=1;outCtx.globalCompositeOperation='source-over';
-  const fn=getOutFn('sv-fn',reiwaFn());
-  if(typeof outC.convertToBlob==='function'){
-    outC.convertToBlob({type:'image/png'}).then(blob=>{const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=fn+'.png';document.body.appendChild(a);a.click();document.body.removeChild(a);setTimeout(()=>URL.revokeObjectURL(url),3000);showToast('PNG書き出し完了');});
-  }else{const a=document.createElement('a');a.href=outC.toDataURL('image/png');a.download=fn+'.png';document.body.appendChild(a);a.click();document.body.removeChild(a);showToast('PNG書き出し完了');}
+  e.preventDefault();e.stopPropagation();svPanel.classList.remove('open');
+  if(isReplaying){showToast('再生中は使えません');return;}
+  showToast('PNG書き出し中…');
+  try{
+    const blob=await exportPNGBlob();
+    _downloadBlob(blob,getOutFn('sv-fn',reiwaFn())+'.png');
+    showToast('PNG書き出し完了');
+  }catch(err){console.error(err);showToast('PNG書き出し失敗: '+err.message);return;}
   if(svPanel._afterSave){const cb=svPanel._afterSave;svPanel._afterSave=null;setTimeout(cb,400);}
 });
 
@@ -4905,174 +5223,397 @@ document.getElementById('sv-go').addEventListener('pointerdown',async e=>{
 
 // ── BPF 読み込み ──────────────────────────────────────────
 function loadBPFFile(file){
-  const reader=new FileReader();
-  reader.onload=async ev=>{
-    try{
-      const payload=JSON.parse(ev.target.result);const{meta,pngs}=payload;
-      if(meta.version!==1)throw new Error('バージョン不一致');
-      // キャンバスサイズ変更
-      if(meta.CW&&meta.CH&&(meta.CW!==CW||meta.CH!==CH)){
-        _disposeAllStrokeDiffSnapshots();
-        gLayers.forEach(l=>_deleteLayerGPU(l));gLayers=[];timeline=[];timelinePos=-1;_recStroke=null;_strokeCount=0;
-        CW=meta.CW;CH=meta.CH;document.getElementById('sz-cur').textContent=CW+'×'+CH;document.querySelectorAll('.sz-opt').forEach(o=>o.classList.toggle('cur',+o.dataset.w===CW&&+o.dataset.h===CH));
-        _resizeStrokeBuf(); // v21 rev5: サイズ変更時に strokeBuf/shadow を再作成
-      }else{_disposeAllStrokeDiffSnapshots();gLayers.forEach(l=>_deleteLayerGPU(l));gLayers=[];timeline=[];timelinePos=-1;_recStroke=null;_strokeCount=0;}
-      if(meta.bgColor)applyBg(meta.bgColor);
-      for(let i=0;i<meta.layers.length;i++){
-        const lm=meta.layers[i];const pngB64=pngs[lm.pngIdx];
-        await new Promise(resolve=>{
-          const img=new Image();img.onload=()=>{
-            const tc=_mkC(CW,CH);const tctx=tc.getContext('2d');tctx.drawImage(img,0,0);
-            // RGBA: PNGからRGBA全チャンネルを読み込み
-          const id=tctx.getImageData(0,0,CW,CH);const rgba=new Uint8Array(CW*CH*4);
-            for(let row=0;row<CH;row++){const fr=CH-1-row;for(let col=0;col<CW;col++){const si=(row*CW+col)*4,di=(fr*CW+col)*4;rgba[di]=id.data[si];rgba[di+1]=id.data[si+1];rgba[di+2]=id.data[si+2];rgba[di+3]=id.data[si+3];}}
-            const tex=makeR8Texture(CW,CH),fbo=makeFBO(tex);
-            gl.bindFramebuffer(gl.FRAMEBUFFER,fbo);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);gl.bindFramebuffer(gl.FRAMEBUFFER,null);
-            gl.bindTexture(gl.TEXTURE_2D,tex);gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,CW,CH,gl.RGBA,gl.UNSIGNED_BYTE,rgba);gl.bindTexture(gl.TEXTURE_2D,null);
-            gLayers.push({id:lm.id||(Date.now()*1000+i),name:lm.name||('Layer '+(i+1)),color:lm.color||[0,0,0],opacity:lm.opacity??1,visible:lm.visible??true,blend:lm.blend||'normal',tex,fbo});
-            resolve();
-          };img.src='data:image/png;base64,'+pngB64;
-        });
-      }
-      gActiveIdx=Math.min(meta.activeIdx||0,gLayers.length-1);
-      fitView();renderLayers();scheduleDraw();setTimeout(captureNow,0);showToast('BPF読み込み完了');
-    }catch(err){showToast('BPF読み込み失敗: '+err.message);console.error(err);}
-  };reader.readAsText(file);
+  if(isReplaying){showToast('再生中は使えません');return;}
+  showToast('BPF読み込み中…');
+  applyBPFFile(file).then(()=>showToast('BPF読み込み完了')).catch(err=>{showToast('BPF読み込み失敗: '+err.message);console.error(err);});
 }
 // BPF開くボタン（削除 - 統合ファイルダイアログで処理）
 // 画像で開く（既存のfile-input）はそのまま
 
 // ── PSD出力（#4: ファイル名入力） ────────────────────────
 document.getElementById('sv-psd').addEventListener('pointerdown',async e=>{
-  e.preventDefault();e.stopPropagation();svPanel.classList.remove('open');showToast('PSD生成中…');
-  await new Promise(r=>setTimeout(r,60));
+  e.preventDefault();e.stopPropagation();svPanel.classList.remove('open');
+  if(isReplaying){showToast('再生中は使えません');return;}
+  showToast('PSD生成中…');await _tick();
   try{
-    const layersData=[];
-    for(const l of gLayers){
-      const r8=new Uint8Array(CW*CH*4);
-      gl.bindFramebuffer(gl.READ_FRAMEBUFFER,l.fbo);gl.readPixels(0,0,CW,CH,gl.RGBA,gl.UNSIGNED_BYTE,r8);gl.bindFramebuffer(gl.READ_FRAMEBUFFER,null);
-      layersData.push({r8,color:l.color,opacity:l.opacity,name:l.name,blend:l.blend,visible:l.visible});
-      await new Promise(r=>setTimeout(r,0));
-    }
-    const psd=buildPSD(layersData);
-    const blob=new Blob([psd],{type:'application/octet-stream'});const url=URL.createObjectURL(blob);
-    const fn=getOutFn('sv-psd-fn',reiwaFn());
-    const a=document.createElement('a');a.href=url;a.download=fn+'.psd';document.body.appendChild(a);a.click();document.body.removeChild(a);
-    setTimeout(()=>URL.revokeObjectURL(url),3000);showToast('PSD出力完了');
-  }catch(err){showToast('PSD失敗: '+err.message);}
+    const blob=await exportPSDBlob();
+    _downloadBlob(blob,getOutFn('sv-psd-fn',reiwaFn())+'.psd');
+    showToast('PSD出力完了');
+  }catch(err){console.error(err);showToast('PSD失敗: '+err.message);}
 });
 
-// ── PSD読み込み ───────────────────────────────────────────
-function loadPSDFile(file){
-  const reader=new FileReader();
-  reader.onload=ev=>{
-    try{
-      const buf=ev.target.result;const v=new DataView(buf);let p=0;
-      const r8=()=>v.getUint8(p++);const r16=()=>{const n=v.getUint16(p,false);p+=2;return n;};const r16s=()=>{const n=v.getInt16(p,false);p+=2;return n;};const r32=()=>{const n=v.getUint32(p,false);p+=4;return n;};const rStr=n=>{let s='';for(let i=0;i<n;i++)s+=String.fromCharCode(r8());return s;};const skip=n=>{p+=n;};
-      const sig=rStr(4);if(sig!=='8BPS')throw new Error('PSDではありません');const ver=r16();if(ver!==1)throw new Error('PSB非対応');
-      skip(6);r16();const H=r32(),W=r32();r16();const colorMode=r16();if(colorMode!==3)throw new Error('RGB以外非対応');
-      skip(r32());skip(r32());const lmiLen=r32();const lmiEnd=p+lmiLen;r32();const layerCount=Math.abs(r16s());if(layerCount===0||layerCount>32)throw new Error('レイヤー数不正');
-      const records=[];
-      for(let li=0;li<layerCount;li++){r32();r32();r32();r32();const nc=r16();const chanInfo=[];for(let c=0;c<nc;c++){const id=r16s();const len=r32();chanInfo.push({id,len});}rStr(4);const blendKey=rStr(4);const opacity=r8()/255;r8();const flags=r8();r8();const visible=!(flags&2);const extraLen=r32();const extraEnd=p+extraLen;skip(4);skip(4);const nameLen=r8();let name='';for(let i=0;i<nameLen;i++)name+=String.fromCharCode(r8());skip((4-(1+nameLen)%4)%4);p=extraEnd;records.push({nc,chanInfo,opacity,visible,name:name||('Layer '+(li+1)),blendMode:blendKey.trim()==='mul'?'multiply':'normal'});}
-      const layerPixels=records.map(rec=>{const chans={};for(const ci of rec.chanInfo){const comp=r16();const nPix=W*H;let data;if(comp===0){data=new Uint8Array(buf,p,nPix);p+=nPix;}else if(comp===1){const rowLens=[];for(let r2=0;r2<H;r2++)rowLens.push(r16());data=new Uint8Array(nPix);let di=0;for(let r2=0;r2<H;r2++){const end=p+rowLens[r2];while(p<end){const hdr=v.getInt8(p++);if(hdr>=0){const nn=hdr+1;for(let i=0;i<nn;i++)data[di++]=r8();}else{const nn=1-hdr;const val2=r8();for(let i=0;i<nn;i++)data[di++]=val2;}}}}else throw new Error('非対応圧縮');chans[ci.id]=data;}return chans;});
-      p=lmiEnd;
-      if(W!==CW||H!==CH){_disposeAllStrokeDiffSnapshots();gLayers.forEach(l=>_deleteLayerGPU(l));gLayers=[];timeline=[];timelinePos=-1;_recStroke=null;_strokeCount=0;CW=W;CH=H;document.getElementById('sz-cur').textContent=CW+'×'+CH;document.querySelectorAll('.sz-opt').forEach(o=>o.classList.toggle('cur',+o.dataset.w===CW&&+o.dataset.h===CH));_resizeStrokeBuf();}
-      else{_disposeAllStrokeDiffSnapshots();gLayers.forEach(l=>_deleteLayerGPU(l));gLayers=[];timeline=[];timelinePos=-1;_recStroke=null;_strokeCount=0;}
-      records.forEach((rec,li)=>{
-        const chans=layerPixels[li];const alpha=chans[-1],R=chans[0],G=chans[1],B=chans[2];
-        // v21 fix: 旧BinaryPaint コードは alpha だけを使い RGB=(0,0,0) 固定で保存していたため
-        // 読み込み時すべて真っ黒になっていた. RGB チャネルを正しく使用する.
-        // PSD は straight alpha 形式. レイヤー FBO は pre-multiplied で保持するため変換が必要.
-        const tex=makeR8Texture(CW,CH),fbo=makeFBO(tex);
-        gl.bindFramebuffer(gl.FRAMEBUFFER,fbo);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);gl.bindFramebuffer(gl.FRAMEBUFFER,null);
-        if(alpha && R && G && B){
-          const rgba=new Uint8Array(CW*CH*4);
-          // PSD の画素レイアウトは上原点行メジャー. FBO は下原点なので Y 反転.
-          for(let row=0;row<CH;row++){
-            const sr=CH-1-row; // FBO 側の行
-            for(let col=0;col<CW;col++){
-              const si=row*CW+col;
-              const di=(sr*CW+col)*4;
-              const a=alpha[si];
-              if(a===0){rgba[di]=0;rgba[di+1]=0;rgba[di+2]=0;rgba[di+3]=0;}
-              else {
-                const av=a/255;
-                rgba[di  ]=Math.round(R[si]*av);
-                rgba[di+1]=Math.round(G[si]*av);
-                rgba[di+2]=Math.round(B[si]*av);
-                rgba[di+3]=a;
-              }
-            }
-          }
-          gl.bindTexture(gl.TEXTURE_2D,tex);
-          gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,CW,CH,gl.RGBA,gl.UNSIGNED_BYTE,rgba);
-          gl.bindTexture(gl.TEXTURE_2D,null);
-        } else if(alpha){
-          // RGB チャネルが欠落している古いマスクレイヤー扱い: 黒で塗る
-          const rgba=new Uint8Array(CW*CH*4);
-          for(let row=0;row<CH;row++){
-            const sr=CH-1-row;
-            for(let col=0;col<CW;col++){
-              const si=row*CW+col, di=(sr*CW+col)*4;
-              const a=alpha[si];
-              rgba[di]=0;rgba[di+1]=0;rgba[di+2]=0;rgba[di+3]=a;
-            }
-          }
-          gl.bindTexture(gl.TEXTURE_2D,tex);
-          gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,CW,CH,gl.RGBA,gl.UNSIGNED_BYTE,rgba);
-          gl.bindTexture(gl.TEXTURE_2D,null);
-        }
-        gLayers.push({id:(Date.now()*1000+Math.random()*999)|0,name:rec.name,color:[0,0,0],opacity:rec.opacity,visible:rec.visible,blend:rec.blendMode,tex,fbo});
-      });
-      gActiveIdx=0;fitView();renderLayers();scheduleDraw();setTimeout(captureNow,0);showToast('PSD読み込み完了 ('+records.length+'レイヤー)');
-    }catch(err){showToast('PSD読み込み失敗: '+err.message);console.error(err);}
-  };reader.readAsArrayBuffer(file);
+// ── PSD読み込み (v66: 非同期ストリーミング / レイヤー範囲(bounds)対応 / 全解像度 / グループ境界を除外) ──
+// 旧実装は全レイヤーを「キャンバス全面サイズ」と仮定していたため, 他アプリが書き出した PSD (レイヤーが
+// 範囲指定で切り詰められている) では位置がずれた. 8bit RGB の raw / RLE に対応. ZIP 圧縮は非対応.
+function _psdDecodeChannel(dv,rw,rh){
+  const comp=dv.getUint16(0);
+  if(comp===0)return new Uint8Array(dv.buffer,dv.byteOffset+2,rw*rh);
+  if(comp!==1)throw new Error('非対応の圧縮形式です (ZIP)');
+  const out=new Uint8Array(rw*rh);let p=2+2*rh;
+  for(let y=0;y<rh;y++){
+    const end=p+dv.getUint16(2+2*y),row=y*rw;let x=0;
+    while(p<end&&x<rw){
+      const hdr=dv.getInt8(p++);
+      if(hdr>=0){const n=hdr+1,m=Math.min(n,rw-x);for(let i=0;i<m;i++)out[row+x+i]=dv.getUint8(p+i);x+=m;p+=n;}
+      else if(hdr!==-128){const n=1-hdr,v=dv.getUint8(p++),m=Math.min(n,rw-x);out.fill(v,row+x,row+x+m);x+=m;}
+    }
+    p=end;
+  }
+  return out;
 }
-
-// ── PSDビルダー ───────────────────────────────────────────
-function buildPSD(layersData){
-  const W=CW,H=CH,NL=layersData.length;
-  const blk=b=>b==='multiply'?'mul ':'norm';
-  function pstr(s){s=(s||'').slice(0,255);const b=[s.length];for(let i=0;i<s.length;i++)b.push(s.charCodeAt(i)&0xFF);while(b.length%4)b.push(0);return b;}
-  // v21 fix: 旧BinaryPaint 1bit 量子化ループを撤去. RGBA8 を正しく読み un-premultiply.
-  // PSD は straight alpha を期待する形式なので pre-mult → straight 変換が必要.
-  const lpix=layersData.map(ld=>{
-    const n=W*H;
-    const a=new Uint8Array(n),r=new Uint8Array(n),g=new Uint8Array(n),b=new Uint8Array(n);
-    for(let row=0;row<H;row++){
-      const src=H-1-row; // Y 反転 (WebGL→PSD)
-      for(let col=0;col<W;col++){
-        const i=row*W+col;
-        const si=(src*W+col)*4;
-        const pa=ld.r8[si+3];
-        a[i]=pa;
-        if(pa===0){r[i]=0;g[i]=0;b[i]=0;}
-        else {
-          const av=pa/255;
-          r[i]=Math.min(255,Math.round(ld.r8[si  ]/av));
-          g[i]=Math.min(255,Math.round(ld.r8[si+1]/av));
-          b[i]=Math.min(255,Math.round(ld.r8[si+2]/av));
+async function loadPSDFile(file){
+  if(isReplaying){showToast('再生中は使えません');return;}
+  showToast('PSD読み込み中…');
+  const newLayers=[];
+  try{
+    const dvAt=async(off,len)=>{if(off+len>file.size)throw new Error('ファイルが途中で終わっています');return new DataView(await file.slice(off,off+len).arrayBuffer());};
+    const hd=await dvAt(0,26);
+    if(String.fromCharCode(hd.getUint8(0),hd.getUint8(1),hd.getUint8(2),hd.getUint8(3))!=='8BPS')throw new Error('PSDではありません');
+    if(hd.getUint16(4)!==1)throw new Error('PSB非対応');
+    const H=hd.getUint32(14),W=hd.getUint32(18),depth=hd.getUint16(22),mode=hd.getUint16(24);
+    if(depth!==8)throw new Error('8bit以外は非対応');
+    if(mode!==3)throw new Error('RGB以外非対応');
+    if(W<1||H<1||W>16384||H>16384)throw new Error('サイズが範囲外です ('+W+'×'+H+')');
+    let pos=26;
+    pos+=4+(await dvAt(pos,4)).getUint32(0);   // カラーモードデータ
+    pos+=4+(await dvAt(pos,4)).getUint32(0);   // 画像リソース
+    if((await dvAt(pos,4)).getUint32(0)===0)throw new Error('レイヤー情報がありません');
+    pos+=4;pos+=4;                              // レイヤー&マスク情報長 / レイヤー情報長
+    const nL=Math.abs((await dvAt(pos,2)).getInt16(0));pos+=2;
+    if(nL===0||nL>64)throw new Error('レイヤー数が不正です ('+nL+')');
+    const win=await dvAt(pos,Math.min(8<<20,file.size-pos));
+    const u8=o=>win.getUint8(o),ch4=o=>String.fromCharCode(u8(o),u8(o+1),u8(o+2),u8(o+3));
+    let q=0;const recs=[];
+    for(let i=0;i<nL;i++){
+      const r={top:win.getInt32(q),left:win.getInt32(q+4),bottom:win.getInt32(q+8),right:win.getInt32(q+12),chans:[]};q+=16;
+      const nc=win.getUint16(q);q+=2;
+      for(let c=0;c<nc;c++){r.chans.push({id:win.getInt16(q),len:win.getUint32(q+2)});q+=6;}
+      q+=4;                                     // '8BIM'
+      const bk=ch4(q);q+=4;
+      r.blend=bk==='mul '?'multiply':(bk==='over'?'overlay':'normal');
+      r.opacity=u8(q)/255;q+=2;                 // 不透明度, クリッピング
+      r.visible=!(u8(q)&2);q+=2;                // フラグ, 詰め
+      const extraEnd=win.getUint32(q)+q+4;q+=4;
+      q+=4+win.getUint32(q);                    // レイヤーマスク
+      q+=4+win.getUint32(q);                    // ブレンド範囲
+      const nlen=u8(q);let name='';for(let k=0;k<nlen;k++)name+=String.fromCharCode(u8(q+1+k));
+      q+=1+nlen;q+=(4-((1+nlen)%4))%4;          // パスカル文字列は 4 バイト境界
+      r.name=name||('Layer '+(i+1));r.sect=0;
+      while(q+12<=extraEnd){                    // タグ付きブロック: lsct = グループ境界
+        const sig=ch4(q);if(sig!=='8BIM'&&sig!=='8B64')break;
+        const key=ch4(q+4),len=win.getUint32(q+8);
+        if(key==='lsct'&&len>=4)r.sect=win.getUint32(q+12);
+        if(key==='luni'&&len>=4){ // Unicode レイヤー名 (UTF-16BE). パスカル文字列は ASCII/MacRoman のため日本語名はここから取る
+          const n=Math.min(win.getUint32(q+12),(len-4)>>1);let nm='';for(let k=0;k<n;k++)nm+=String.fromCharCode(win.getUint16(q+16+2*k));
+          if(nm)r.uname=nm.replace(/\0+$/,'');
+        }
+        q+=12+len+((4-(len%4))%4);
+      }
+      if(r.uname)r.name=r.uname;
+      q=extraEnd;recs.push(r);
+    }
+    let off=pos+q;                              // 最初のチャンネルデータ
+    for(const r of recs){
+      const rw=r.right-r.left,rh=r.bottom-r.top;
+      const usable=!(r.sect>=1&&r.sect<=3)&&rw>0&&rh>0; // グループ境界/空レイヤーは読み飛ばす
+      const planes={};
+      for(const c of r.chans){
+        const start=off;off+=c.len;
+        if(!usable||c.id<-1||c.id>2)continue;
+        planes[c.id]=_psdDecodeChannel(await dvAt(start,c.len),rw,rh);
+      }
+      if(!usable)continue;
+      const layer=_newLayerObj(r.name,W,H);layer.opacity=r.opacity;layer.visible=r.visible;layer.blend=r.blend;
+      newLayers.push(layer);
+      const vx0=Math.max(0,r.left),vy0=Math.max(0,r.top),vx1=Math.min(W,r.right),vy1=Math.min(H,r.bottom),vw=vx1-vx0;
+      if(vw>0&&vy1>vy0){
+        const A=planes[-1],R=planes[0],G=planes[1],B=planes[2];
+        for(let y=vy0;y<vy1;y+=256){              // 256 行ずつ straight → premultiplied へ変換して書き込む
+          const bh=Math.min(256,vy1-y),buf=new Uint8Array(vw*bh*4);
+          for(let rr=0;rr<bh;rr++){
+            const sb=(y+rr-r.top)*rw+(vx0-r.left);
+            for(let cc=0;cc<vw;cc++){
+              const si=sb+cc,a=A?A[si]:255;if(!a)continue;
+              const o=(rr*vw+cc)*4,rv=R?R[si]:0,gv=G?G[si]:0,bv=B?B[si]:0;
+              if(a===255){buf[o]=rv;buf[o+1]=gv;buf[o+2]=bv;buf[o+3]=255;}
+              else{const k=a/255;buf[o]=Math.round(rv*k);buf[o+1]=Math.round(gv*k);buf[o+2]=Math.round(bv*k);buf[o+3]=a;}
+            }
+          }
+          layerWriteRect(layer,vx0,y,vw,bh,buf);
         }
       }
+      await new Promise(res=>setTimeout(res,0));
     }
-    return[a,r,g,b];
-  });
-  const n=W*H;const[bgr,bgg,bgb]=hexToRGBint('#ffffff'); // bg always white
-  const mR=new Uint8Array(n).fill(bgr),mG=new Uint8Array(n).fill(bgg),mB=new Uint8Array(n).fill(bgb);
-  layersData.forEach((ld,li)=>{if(!ld.visible)return;const op=ld.opacity;const[al,rc,gc,bc]=lpix[li];for(let i=0;i<n;i++){const aa=(al[i]/255)*op;if(!aa)continue;mR[i]=mR[i]*(1-aa)+rc[i]*aa|0;mG[i]=mG[i]*(1-aa)+gc[i]*aa|0;mB[i]=mB[i]*(1-aa)+bc[i]*aa|0;}});
-  const chanLen=2+n;const pnames=layersData.map(ld=>pstr(ld.name));
-  const totalRec=pnames.reduce((s,pn)=>s+66+pn.length,0);const liBodyLen=2+totalRec+NL*4*chanLen;
-  const liPad=liBodyLen+(liBodyLen&1);const lmiLen=4+liPad+4;const totalSize=26+4+4+4+lmiLen+2+3*n;
-  const out=new Uint8Array(totalSize);let p=0;
-  const w8=v=>out[p++]=v&0xFF;const w16=v=>{w8(v>>8);w8(v);};const w16s=v=>w16(v<0?v+0x10000:v);
-  const w32=v=>{w8(v>>>24);w8(v>>>16&255);w8(v>>>8&255);w8(v&255);};
-  const ws=s=>{for(let i=0;i<s.length;i++)w8(s.charCodeAt(i));};const wb=a=>{out.set(a,p);p+=a.length;};
-  ws('8BPS');w16(1);p+=6;w16(3);w32(H);w32(W);w16(8);w16(3);w32(0);w32(0);w32(lmiLen);w32(liPad);w16s(NL);
-  layersData.forEach((ld,li)=>{w32(0);w32(0);w32(H);w32(W);w16(4);w16s(-1);w32(chanLen);w16(0);w32(chanLen);w16(1);w32(chanLen);w16(2);w32(chanLen);ws('8BIM');ws(blk(ld.blend));w8(Math.round(ld.opacity*255));w8(0);w8(ld.visible?0:2);w8(0);const pn=pnames[li];w32(8+pn.length);w32(0);w32(0);wb(pn);});
-  layersData.forEach((_,li)=>{lpix[li].forEach(ch=>{w16(0);wb(ch);});});
-  if(liBodyLen&1)w8(0);w32(0);w16(0);wb(mR);wb(mG);wb(mB);
-  if(p!==totalSize)throw new Error(`PSD size error: ${p} vs ${totalSize}`);return out;
+    if(!newLayers.length)throw new Error('読み込めるレイヤーがありません');
+    // ここまで成功したら現在の絵と入れ替える (失敗時に現在の絵を失わない)
+    cancelSel();_disposeAllStrokeDiffSnapshots();
+    for(const l of gLayers)_deleteLayerGPU(l);
+    gLayers=newLayers;gActiveIdx=0;CW=W;CH=H;
+    _resetTimeline(false);_resizeStrokeBuf();
+    document.getElementById('sz-cur').textContent=CW+'×'+CH;
+    document.querySelectorAll('.sz-opt').forEach(o=>o.classList.toggle('cur',+o.dataset.w===CW&&+o.dataset.h===CH));
+    fitView();renderLayers();scheduleDraw();setTimeout(captureNow,0);
+    showToast('PSD読み込み完了 ('+newLayers.length+'レイヤー)');
+  }catch(err){
+    for(const l of newLayers){try{_deleteLayerGPU(l);}catch(_){}}
+    showToast('PSD読み込み失敗: '+err.message);console.error(err);
+  }
 }
+
+// ===== v67: 全解像度の書き出し・保存 (段階 1b) =====
+// 旧実装は全レイヤーを CW×CH で一括読み出し (4x で 1 レイヤー約 236MB) し, canvas / 巨大配列に載せていたため
+// 4096 を超えるサイズで壊れた. 新実装はすべて「帯 (数百行) 単位」で GPU 合成 → 読み出し → 逐次エンコードする.
+const _tick=()=>new Promise(r=>setTimeout(r,0));
+function _downloadBlob(blob,name){
+  const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=name;
+  document.body.appendChild(a);a.click();document.body.removeChild(a);setTimeout(()=>URL.revokeObjectURL(url),60000);
+}
+// ---- 全解像度の合成 (帯単位). 画面表示と同じ COMP_FS を使うため, ブレンドモード/不透明度の結果が画面と一致する ----
+const BAND_H=256;
+function _bandBegin(){
+  const W=CW,mk=()=>{const tex=makeRGBATexture(W,BAND_H);return {tex,fbo:makeFBO(tex)};};
+  return {W,a:mk(),b:mk()};
+}
+function _bandEnd(bc){
+  for(const x of [bc.a,bc.b]){try{gl.deleteFramebuffer(x.fbo);gl.deleteTexture(x.tex);}catch(_){}}
+  gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+}
+// キャンバス行 [y0, y0+BAND_H) を合成し, 有効行 (キャンバス内) の RGB (上原点, 白背景) を返す
+function _bandRGB(bc,y0){
+  const W=bc.W,bh=BAND_H,u=_compU,valid=Math.min(bh,CH-y0);
+  let src=bc.a,dst=bc.b,first=true;
+  gl.disable(gl.BLEND);gl.useProgram(PROG.comp);gl.bindVertexArray(quadVAO);
+  for(const l of gLayers){
+    if(!l.visible)continue;
+    for(const row of _chunkGrid(l))for(const c of row){
+      if(!c.fbo||!c.tex||c.oy+c.ch<=y0||c.oy>=y0+bh)continue;
+      gl.bindFramebuffer(gl.FRAMEBUFFER,dst.fbo);gl.viewport(0,0,W,bh);
+      gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,c.tex);gl.uniform1i(u.layer,0);
+      gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,first?c.tex:src.tex);gl.uniform1i(u.base,1);
+      gl.uniform1f(u.opacity,l.opacity);gl.uniform1i(u.blend,{normal:0,multiply:1,overlay:2}[l.blend]||0);
+      gl.uniform1i(u.first,first?1:0);gl.uniform3f(u.bg,1,1,1);
+      gl.uniform2f(u.screen,W,bh);gl.uniform2f(u.canvas,CW,CH);gl.uniform2f(u.vxy,0,-y0);gl.uniform1f(u.vscale,1);gl.uniform1i(u.flip,0);gl.uniform1f(u.vrot,0);
+      gl.uniform2f(ul(PROG.comp,'u_chunkOffset'),c.ox,c.oy);gl.uniform2f(ul(PROG.comp,'u_chunkSize'),c.cw,c.ch);
+      gl.drawArrays(gl.TRIANGLES,0,6);
+      const t=src;src=dst;dst=t;first=false;
+    }
+  }
+  gl.bindVertexArray(null);
+  const out=new Uint8Array(W*valid*3);
+  if(first){out.fill(255);gl.bindFramebuffer(gl.FRAMEBUFFER,null);return out;}
+  const px=new Uint8Array(W*valid*4);
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER,src.fbo);gl.readPixels(0,bh-valid,W,valid,gl.RGBA,gl.UNSIGNED_BYTE,px);
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER,null);gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+  for(let r=0;r<valid;r++){ // GL 行 (下から) → 上原点
+    const so=(valid-1-r)*W*4;let d=r*W*3;
+    for(let x=0;x<W;x++){const o=so+x*4;out[d++]=px[o];out[d++]=px[o+1];out[d++]=px[o+2];}
+  }
+  return out;
+}
+// ---- PNG (ストリーム圧縮). CompressionStream('deflate') = zlib 形式 = PNG の IDAT そのもの ----
+const _crcTab=(()=>{const t=new Uint32Array(256);for(let n=0;n<256;n++){let c=n;for(let k=0;k<8;k++)c=c&1?0xEDB88320^(c>>>1):c>>>1;t[n]=c>>>0;}return t;})();
+function _crc32(buf,c){c=(c===undefined?0xFFFFFFFF:c);for(let i=0;i<buf.length;i++)c=_crcTab[(c^buf[i])&255]^(c>>>8);return c>>>0;}
+function _pngChunk(type,data){
+  const n=data.length,out=new Uint8Array(12+n),dv=new DataView(out.buffer);
+  dv.setUint32(0,n);for(let i=0;i<4;i++)out[4+i]=type.charCodeAt(i);out.set(data,8);
+  dv.setUint32(8+n,(_crc32(out.subarray(4,8+n))^0xFFFFFFFF)>>>0);
+  return out;
+}
+async function _encodePNGStream(W,H,getBandRGB,onBand){
+  const parts=[new Uint8Array([137,80,78,71,13,10,26,10])];
+  const ihdr=new Uint8Array(13),iv=new DataView(ihdr.buffer);iv.setUint32(0,W);iv.setUint32(4,H);ihdr[8]=8;ihdr[9]=2; // 8bit RGB
+  parts.push(_pngChunk('IHDR',ihdr));
+  const cs=new CompressionStream('deflate'),writer=cs.writable.getWriter(),reader=cs.readable.getReader();
+  const collect=(async()=>{for(;;){const {done,value}=await reader.read();if(done)break;if(value&&value.length)parts.push(_pngChunk('IDAT',value));}})();
+  const stride=W*3;
+  for(let y0=0;y0<H;y0+=BAND_H){
+    const rgb=await getBandRGB(y0),rows=rgb.length/stride,out=new Uint8Array(rows*(stride+1));
+    for(let r=0;r<rows;r++){ // フィルタ 1 (Sub): 平坦部が 0 になり圧縮が効く
+      const so=r*stride,d=r*(stride+1);out[d]=1;
+      for(let i=0;i<stride;i++)out[d+1+i]=(rgb[so+i]-(i>=3?rgb[so+i-3]:0))&255;
+    }
+    await writer.write(out);
+    if(onBand)onBand(Math.min(1,(y0+BAND_H)/H));
+    await _tick();
+  }
+  await writer.close();await collect;
+  parts.push(_pngChunk('IEND',new Uint8Array(0)));
+  return new Blob(parts,{type:'image/png'});
+}
+async function exportPNGBlob(){
+  const bc=_bandBegin();
+  try{
+    const W=CW,H=CH,get=async y0=>_bandRGB(bc,y0);
+    if(typeof CompressionStream!=='undefined')return await _encodePNGStream(W,H,get,p=>showToast('PNG書き出し中… '+Math.round(p*100)+'%'));
+    if(W>4096||H>4096)throw new Error('この環境では 4096 を超えるサイズの PNG 書き出しに対応していません');
+    // 圧縮ストリームが無い環境: 4096 以下なら canvas で書き出す
+    const img=new Uint8ClampedArray(W*H*4);
+    for(let y0=0;y0<H;y0+=BAND_H){const rgb=_bandRGB(bc,y0),rows=rgb.length/(W*3);for(let i=0;i<rows*W;i++){const o=(y0*W+i)*4;img[o]=rgb[i*3];img[o+1]=rgb[i*3+1];img[o+2]=rgb[i*3+2];img[o+3]=255;}}
+    const cv=_mkC(W,H);cv.getContext('2d').putImageData(new ImageData(img,W,H),0,0);
+    if(typeof cv.convertToBlob==='function')return await cv.convertToBlob({type:'image/png'});
+    return await new Promise(res=>cv.toBlob(res,'image/png'));
+  }finally{_bandEnd(bc);}
+}
+// ---- PSD 書き出し (RLE 圧縮 / レイヤーは実体化チャンクの外接矩形に切り詰め / Unicode レイヤー名) ----
+function _packBitsRow(row){
+  // 3 個以上の連続だけを繰り返しにし, 2 個以下はリテラルに含める (これにより最悪でも n+ceil(n/128)+1 バイトに収まる)
+  const n=row.length,out=new Uint8Array(n+Math.ceil(n/128)+2);let o=0,i=0;
+  while(i<n){
+    let run=1;while(i+run<n&&row[i+run]===row[i]&&run<128)run++;
+    if(run>=3){out[o++]=257-run;out[o++]=row[i];i+=run;}
+    else{
+      let j=i+run;
+      while(j<n&&j-i<128&&!(j+2<n&&row[j]===row[j+1]&&row[j]===row[j+2]))j++;
+      const m=Math.min(j-i,128);out[o++]=m-1;for(let k=0;k<m;k++)out[o++]=row[i+k];i+=m;
+    }
+  }
+  return out.subarray(0,o);
+}
+async function exportPSDBlob(){
+  const W=CW,H=CH;
+  const u16=v=>[(v>>8)&255,v&255],u32=v=>[(v>>>24)&255,(v>>>16)&255,(v>>>8)&255,v&255];
+  const body=[],recs=[];
+  let li=0;
+  for(const l of gLayers){
+    showToast('PSD生成中… レイヤー '+(++li)+'/'+gLayers.length);await _tick();
+    let x0=Infinity,y0=Infinity,x1=-Infinity,y1=-Infinity;
+    for(const row of _chunkGrid(l))for(const c of row)if(c.fbo){x0=Math.min(x0,c.ox);y0=Math.min(y0,c.oy);x1=Math.max(x1,c.ox+c.cw);y1=Math.max(y1,c.oy+c.ch);}
+    const empty=!(x1>x0&&y1>y0),rw=empty?0:x1-x0,rh=empty?0:y1-y0;
+    const enc=[[],[],[],[]],lens=[[],[],[],[]]; // チャンネル順: A, R, G, B
+    if(!empty){
+      for(let y=y0;y<y1;y+=128){
+        const bh=Math.min(128,y1-y),px=layerReadRect(l,x0,y,rw,bh);
+        for(let r=0;r<bh;r++){
+          const rowA=new Uint8Array(rw),rowR=new Uint8Array(rw),rowG=new Uint8Array(rw),rowB=new Uint8Array(rw);
+          for(let c=0;c<rw;c++){
+            const o=(r*rw+c)*4,a=px[o+3];if(!a)continue;rowA[c]=a;
+            if(a===255){rowR[c]=px[o];rowG[c]=px[o+1];rowB[c]=px[o+2];}
+            else{const k=255/a;rowR[c]=Math.min(255,Math.round(px[o]*k));rowG[c]=Math.min(255,Math.round(px[o+1]*k));rowB[c]=Math.min(255,Math.round(px[o+2]*k));} // 乗算済み → straight
+          }
+          [rowA,rowR,rowG,rowB].forEach((rr,ci)=>{const e=_packBitsRow(rr);enc[ci].push(e);lens[ci].push(e.length);});
+        }
+        await _tick();
+      }
+    }
+    const ids=[-1,0,1,2],chans=[];
+    for(let ci=0;ci<4;ci++){
+      if(empty){chans.push({id:ids[ci],len:2,parts:[new Uint8Array([0,0])]});continue;}
+      const head=new Uint8Array(2+2*rh);head[1]=1;for(let r=0;r<rh;r++){head[2+2*r]=lens[ci][r]>>8;head[3+2*r]=lens[ci][r]&255;}
+      chans.push({id:ids[ci],len:2+2*rh+lens[ci].reduce((a,b)=>a+b,0),parts:[head,...enc[ci]]});
+    }
+    const name=(l.name||'Layer').slice(0,255);
+    const pas=[Math.min(255,name.replace(/[^\x20-\x7e]/g,'?').length)];
+    for(const ch of name.replace(/[^\x20-\x7e]/g,'?').slice(0,255))pas.push(ch.charCodeAt(0));
+    while(pas.length%4)pas.push(0);
+    const uni=[];for(let k=0;k<name.length;k++){const cc=name.charCodeAt(k);uni.push((cc>>8)&255,cc&255);}
+    const luni=[...u32(name.length),...uni];while(luni.length%4)luni.push(0);
+    const extra=[...u32(0),...u32(0),...pas,...[56,66,73,77],...[108,117,110,105],...u32(luni.length),...luni]; // マスク長0, ブレンド範囲長0, 名前, '8BIM'+'luni'
+    const key=l.blend==='multiply'?'mul ':(l.blend==='overlay'?'over':'norm');
+    const rec=[...u32(empty?0:y0),...u32(empty?0:x0),...u32(empty?0:y1),...u32(empty?0:x1),...u16(4)];
+    for(const c of chans)rec.push(...u16(c.id&0xffff),...u32(c.len));
+    rec.push(56,66,73,77,...key.split('').map(ch=>ch.charCodeAt(0)),Math.round((l.opacity??1)*255),0,l.visible?0:2,0,...u32(extra.length),...extra);
+    recs.push(new Uint8Array(rec));
+    for(const c of chans)body.push(...c.parts);
+  }
+  // レイヤー情報
+  const recBytes=recs.reduce((a,r)=>a+r.length,0),dataBytes=body.reduce((a,b)=>a+b.length,0);
+  let liLen=2+recBytes+dataBytes;const pad=liLen%2;liLen+=pad;
+  const layerSec=[new Uint8Array([...u32(4+liLen+4),...u32(liLen),...u16(gLayers.length)]),...recs,...body];
+  if(pad)layerSec.push(new Uint8Array([0]));
+  layerSec.push(new Uint8Array(u32(0))); // グローバルレイヤーマスク情報 (なし)
+  // 合成画像 (RLE): 先に全チャンネルの行長テーブル, 続いて R, G, B の行データ
+  showToast('PSD生成中… 合成画像');await _tick();
+  const bc=_bandBegin(),encM=[[],[],[]],lenM=[[],[],[]];
+  try{
+    for(let y=0;y<H;y+=BAND_H){
+      const rgb=_bandRGB(bc,y),rows=rgb.length/(W*3);
+      for(let r=0;r<rows;r++)for(let ci=0;ci<3;ci++){
+        const row=new Uint8Array(W);for(let c=0;c<W;c++)row[c]=rgb[(r*W+c)*3+ci];
+        const e=_packBitsRow(row);encM[ci].push(e);lenM[ci].push(e.length);
+      }
+      await _tick();
+    }
+  }finally{_bandEnd(bc);}
+  const tbl=new Uint8Array(2+3*H*2);tbl[1]=1;let tp=2;
+  for(let ci=0;ci<3;ci++)for(let r=0;r<H;r++){tbl[tp++]=lenM[ci][r]>>8;tbl[tp++]=lenM[ci][r]&255;}
+  const head=new Uint8Array([56,66,80,83,0,1,0,0,0,0,0,0,0,3,...u32(H),...u32(W),0,8,0,3,...u32(0),...u32(0)]); // 8BPS, v1, ch=3, H, W, 8bit, RGB, 色モード長0, 画像リソース長0
+  return new Blob([head,...layerSec,tbl,...encM[0],...encM[1],...encM[2]],{type:'application/octet-stream'});
+}
+// ---- BPF v3: 独自バイナリ形式 (チャンク単位 deflate / 先頭ヘッダだけ読めばギャラリー表示できる) ----
+//   'BPF3' + u32 ヘッダ長 + ヘッダ JSON(UTF-8) + 本体. 本体 = 各チャンクの deflate-raw (乗算済み RGBA, GL 配置).
+//   旧形式 (JSON + base64 PNG) は読み込みのみ対応. 全面透明のチャンクは保存しない (スパース).
+const BPF3_MAGIC='BPF3';
+async function _deflateRaw(u8){const cs=new CompressionStream('deflate-raw'),w=cs.writable.getWriter();w.write(u8);w.close();return new Uint8Array(await new Response(cs.readable).arrayBuffer());}
+async function _inflateRaw(u8){const ds=new DecompressionStream('deflate-raw'),w=ds.writable.getWriter();w.write(u8);w.close();return new Uint8Array(await new Response(ds.readable).arrayBuffer());}
+async function buildBPF3(thumbDataUrl){
+  const parts=[],layers=[];let off=0;
+  for(const l of gLayers){
+    const ml={id:l.id,name:l.name,color:l.color,opacity:l.opacity,visible:l.visible,blend:l.blend,chunks:[]};
+    for(const row of _chunkGrid(l))for(const c of row){
+      if(!c.fbo)continue;
+      const buf=new Uint8Array(c.cw*c.ch*4);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER,c.fbo);gl.readPixels(0,0,c.cw,c.ch,gl.RGBA,gl.UNSIGNED_BYTE,buf);gl.bindFramebuffer(gl.READ_FRAMEBUFFER,null);
+      let any=false;for(let i=3;i<buf.length;i+=4){if(buf[i]){any=true;break;}}
+      if(!any)continue;
+      const z=await _deflateRaw(buf);parts.push(z);
+      ml.chunks.push({ox:c.ox,oy:c.oy,cw:c.cw,ch:c.ch,off,len:z.length});off+=z.length;
+      await _tick();
+    }
+    layers.push(ml);
+  }
+  const hb=new TextEncoder().encode(JSON.stringify({version:3,CW,CH,bgColor,activeIdx:gActiveIdx,savedAt:new Date().toISOString(),thumb:thumbDataUrl,layers}));
+  const pre=new Uint8Array(8);for(let i=0;i<4;i++)pre[i]=BPF3_MAGIC.charCodeAt(i);new DataView(pre.buffer).setUint32(4,hb.length);
+  return new Blob([pre,hb,...parts],{type:'application/octet-stream'});
+}
+async function readBPFMeta(file){
+  const head=new Uint8Array(await file.slice(0,8).arrayBuffer());
+  if(head.length>=8&&String.fromCharCode(head[0],head[1],head[2],head[3])===BPF3_MAGIC){
+    const hl=new DataView(head.buffer).getUint32(4);
+    return JSON.parse(new TextDecoder().decode(await file.slice(8,8+hl).arrayBuffer()));
+  }
+  return JSON.parse(await file.text()).meta;
+}
+// 読み込んだ内容で現在の絵を入れ替える (新規レイヤー群は GPU 上に完成済み. 失敗時に現在の絵を失わないよう最後に行う)
+function _adoptDocument(newLayers,W,H,activeIdx,bg){
+  cancelSel();_disposeAllStrokeDiffSnapshots();
+  for(const l of gLayers)_deleteLayerGPU(l);
+  gLayers=newLayers;gActiveIdx=Math.max(0,Math.min(activeIdx||0,newLayers.length-1));CW=W;CH=H;
+  _resetTimeline(false);_resizeStrokeBuf();
+  if(bg)applyBg(bg);
+  document.getElementById('sz-cur').textContent=CW+'×'+CH;
+  document.querySelectorAll('.sz-opt').forEach(o=>o.classList.toggle('cur',+o.dataset.w===CW&&+o.dataset.h===CH));
+  fitView();renderLayers();scheduleDraw();setTimeout(captureNow,0);
+}
+async function loadBPF3(file){
+  const hl=new DataView(await file.slice(0,8).arrayBuffer()).getUint32(4);
+  const meta=JSON.parse(new TextDecoder().decode(await file.slice(8,8+hl).arrayBuffer()));
+  if(meta.version!==3)throw new Error('バージョン不一致');
+  const W=meta.CW,H=meta.CH,base=8+hl;
+  if(!(W>0&&H>0&&W<=16384&&H<=16384))throw new Error('サイズが不正です');
+  const newLayers=[];
+  try{
+    for(const lm of meta.layers){
+      const layer=_newLayerObj(lm.name||'Layer',W,H);
+      layer.id=lm.id||layer.id;layer.color=lm.color||[0,0,0];layer.opacity=lm.opacity??1;layer.visible=lm.visible??true;layer.blend=lm.blend||'normal';
+      newLayers.push(layer);
+      for(const c of lm.chunks||[]){
+        const raw=await _inflateRaw(new Uint8Array(await file.slice(base+c.off,base+c.off+c.len).arrayBuffer()));
+        if(raw.length!==c.cw*c.ch*4)throw new Error('データが壊れています');
+        const top=new Uint8Array(raw.length),rb=c.cw*4;
+        for(let r=0;r<c.ch;r++)top.set(raw.subarray(r*rb,(r+1)*rb),(c.ch-1-r)*rb); // GL 配置 (下原点) → 上原点
+        layerWriteRect(layer,c.ox,c.oy,c.cw,c.ch,top);
+        await _tick();
+      }
+    }
+    _adoptDocument(newLayers,W,H,meta.activeIdx,meta.bgColor);
+  }catch(e){for(const l of newLayers){try{_deleteLayerGPU(l);}catch(_){}}throw e;}
+}
+async function applyBPFFile(file){
+  const head=new Uint8Array(await file.slice(0,4).arrayBuffer());
+  if(String.fromCharCode(...head)===BPF3_MAGIC)return loadBPF3(file);
+  return applyBPFPayload(await file.text()); // 旧形式 (v1/v2)
+}
+
 // ── カラーホイールピッカー ────────────────────────────────
 // 外リング=Hue、内側正方形=Saturation(x)×Value(y) 正しいHSV実装
 let _cpCallback=null,_cpHue=0,_cpSat=0,_cpVal=1;
@@ -5463,40 +6004,22 @@ document.querySelectorAll('.sp-slot').forEach(el=>{
     else{if(spSlots[idx])spActivateTool(idx);else{spSaveCurrentTool(idx);showToast(`スロット${idx+1}に登録`);}}_lt=now;
   },{passive:false});
 });
-// ── キャンバス90°回転 ────────────────────────────────────
-async function rotateCanvas90CW(){
-  showToast('キャンバス回転中…');
-  const newW=CH,newH=CW; // swap
-  const rotatedLayers=[];
-  for(const l of gLayers){
-    const r8=new Uint8Array(CW*CH*4);
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER,l.fbo);gl.readPixels(0,0,CW,CH,gl.RGBA,gl.UNSIGNED_BYTE,r8);gl.bindFramebuffer(gl.READ_FRAMEBUFFER,null);
-    // 90°CW回転 (GL座標 y=0=bottom)
-    // 検証済み公式: r8new[ny*newW+nx] = r8[nx*CW+(CW-1-ny)]
-    // where newW=CH(old height), newH=CW(old width)
-    const r8new=new Uint8Array(newW*newH*4);
-    for(let ny=0;ny<newH;ny++){for(let nx=0;nx<newW;nx++){
-      const si=(nx*CW+(CW-1-ny))*4, di=(ny*newW+nx)*4;
-      r8new[di]=r8[si];r8new[di+1]=r8[si+1];r8new[di+2]=r8[si+2];r8new[di+3]=r8[si+3];
-    }}
-    rotatedLayers.push({l,r8new});
-    await new Promise(r=>setTimeout(r,0));
-  }
-  const oldCW=CW,oldCH=CH;CW=newW;CH=newH;
-  // rev23: 座標系変更で既存 snapshot は無効. timeline クリア前に GPU 解放.
-  _disposeAllStrokeDiffSnapshots();
-  timeline=[];timelinePos=-1;_recStroke=null;_strokeCount=0;
-  for(const{l,r8new}of rotatedLayers){
-    const nt=makeR8Texture(CW,CH),nf=makeFBO(nt);
-    gl.bindFramebuffer(gl.FRAMEBUFFER,nf);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);gl.bindFramebuffer(gl.FRAMEBUFFER,null);
-    gl.bindTexture(gl.TEXTURE_2D,nt);gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,CW,CH,gl.RGBA,gl.UNSIGNED_BYTE,r8new);gl.bindTexture(gl.TEXTURE_2D,null);
-    _deleteLayerGPU(l);l.tex=nt;l.fbo=nf;l.chunks=null;l.chunkCols=1;l.chunkRows=1;
-  }
+// ── キャンバス90°回転 (v66: GPU・全解像度. CPU へ読み出さない) ─────────────
+function rotateCanvas90CW(){
+  if(isReplaying){showToast('再生中は使えません');return;}
+  cancelSel();showToast('キャンバス回転中…');
+  const oldCW=CW,oldCH=CH,newW=oldCH,newH=oldCW;
+  // 時計回り: 元 (x,y) → 新 (oldCH-y, x). 逆写像 dst(X,Y) → src(x=Y, y=oldCH-X)
+  const A=[0,1,-1,0],b=[0,oldCH];
+  for(const l of gLayers)_transformLayer(l,newW,newH,A,b);
+  CW=newW;CH=newH;
+  _disposeAllStrokeDiffSnapshots();_resetTimeline(false);_resizeStrokeBuf();
+  // 下絵も一緒に回す
+  {const cx=refTransform.cx,cy=refTransform.cy;refTransform.cx=oldCH-cy;refTransform.cy=cx;refTransform.rot+=Math.PI/2;}
   document.getElementById('sz-cur').textContent=CW+'×'+CH;
   document.querySelectorAll('.sz-opt').forEach(o=>o.classList.toggle('cur',+o.dataset.w===CW&&+o.dataset.h===CH));
-  // v21 rev5: _resizeStrokeBuf に統一
-  _resizeStrokeBuf();
-  fitView();setTimeout(captureNow,0);renderLayers();showToast(`キャンバス回転完了 ${CW}×${CH}`);
+  fitView();renderLayers();scheduleDraw();
+  setTimeout(()=>{lastCaptureTime=0;captureNow('canvas_rotate');showToast(`キャンバス回転完了 ${CW}×${CH}`);},0);
 }
 document.getElementById('rotate-canvas-btn').addEventListener('pointerdown',e=>{e.preventDefault();e.stopPropagation();rotateCanvas90CW();});
 
@@ -5638,37 +6161,19 @@ async function opfsRoot(){
   return await root.getDirectoryHandle(OPFS_DIR, {create:true});
 }
 
-// サムネイルをJPEGBase64で生成（現在のキャンバス状態から）
+// サムネイルをJPEGBase64で生成 (v66: GPU 縮小 + 合成. 全チャンク・全解像度に対応. CPU へ全面読み出ししない)
 async function genThumb(){
-  const sc = Math.min(1, THUMB_W / Math.max(CW,CH));
-  const tw = Math.round(CW*sc), th = Math.round(CH*sc);
-  const tc = Object.assign(document.createElement('canvas'),{width:tw,height:th});
-  const ctx = tc.getContext('2d');
-  // 背景色
-  ctx.fillStyle = '#ffffff'; ctx.fillRect(0,0,tw,th);
-  // 各レイヤーを合成（下から）
-  for(const l of gLayers){
-    if(!l.visible) continue;
-    const r8 = new Uint8Array(CW*CH*4); // RGBA
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER,l.fbo);
-    gl.readPixels(0,0,CW,CH,gl.RGBA,gl.UNSIGNED_BYTE,r8);
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER,null);
-    const tmp = Object.assign(document.createElement('canvas'),{width:CW,height:CH});
-    const tctx = tmp.getContext('2d');
-    const rgba = new Uint8ClampedArray(CW*CH*4);
-    for(let row=0;row<CH;row++){
-      const fr=CH-1-row;
-      for(let col2=0;col2<CW;col2++){
-        const si=(fr*CW+col2)*4,di=(row*CW+col2)*4;
-        rgba[di]=r8[si];rgba[di+1]=r8[si+1];rgba[di+2]=r8[si+2];rgba[di+3]=Math.round(r8[si+3]*l.opacity);
-      }
+  const sc=Math.min(1,THUMB_W/Math.max(CW,CH));
+  const tw=Math.max(1,Math.round(CW*sc)),th=Math.max(1,Math.round(CH*sc));
+  const smalls=[],items=[];
+  try{
+    for(const l of gLayers){
+      if(!l.visible)continue;
+      const t=_renderLayerSmall(l,tw,th);smalls.push(t);
+      items.push({tex:t.tex,opacity:l.opacity,blend:l.blend});
     }
-    tctx.putImageData(new ImageData(rgba,CW,CH),0,0);
-    ctx.globalAlpha = l.opacity;
-    ctx.drawImage(tmp,0,0,tw,th);
-    ctx.globalAlpha = 1;
-  }
-  return tc.toDataURL('image/jpeg', THUMB_Q);
+    return _compositeSmall(items,tw,th).toDataURL('image/jpeg',THUMB_Q);
+  }finally{for(const t of smalls)_disposeSmall(t);}
 }
 
 // BPFペイロードを生成（サムネイル埋め込み版）
@@ -5765,7 +6270,7 @@ async function applyBPFPayload(payloadStr){
     // キャンバスサイズ変更
     _disposeAllStrokeDiffSnapshots();
     gLayers.forEach(l=>_deleteLayerGPU(l));
-    gLayers=[];timeline=[];timelinePos=-1;_recStroke=null;_strokeCount=0;
+    gLayers=[];_resetTimeline(false);
     CW=meta.CW;CH=meta.CH;
     document.getElementById('sz-cur').textContent=CW+'×'+CH;
     document.querySelectorAll('.sz-opt').forEach(o=>o.classList.toggle('cur',+o.dataset.w===CW&&+o.dataset.h===CH));
@@ -5842,8 +6347,7 @@ async function refreshGallery(){
     (async()=>{
       try{
         const file = await f.handle.getFile();
-        const text = await file.text();
-        const meta = JSON.parse(text).meta;
+        const meta = await readBPFMeta(file); // v67: v3 は先頭ヘッダだけ読む (巨大ファイルを全部読まない)
         const thumb = meta.thumb || '';
         const thumbEl = thumb
           ? `<img class="gal-thumb" src="${thumb}" alt="">`
@@ -5856,7 +6360,7 @@ async function refreshGallery(){
           if(e.target.classList.contains('gal-del'))return;
           e.preventDefault();e.stopPropagation();
           // プレビューダイアログ
-          showBPFPreview(meta, text, f.name, f.lastModified);
+          showBPFPreview(meta, file, f.name, f.lastModified);
         });
       } catch(e){ item.querySelector('div').textContent='読み取りエラー'; }
     })();
@@ -5895,28 +6399,28 @@ async function openFromPreview(){
   closeBPFPreview();closeGallery();
   showToast('読み込み中…');
   try{
-    await applyBPFPayload(payload);
+    await applyBPFFile(payload); // v67: payload = File (v3 / 旧形式を自動判別)
     showToast('読み込み完了');
   }catch(err){showToast('読み込み失敗: '+err.message);}
 }
 
 // ─── saveBPF の置き換え（OPFS保存 + 外部ダウンロード） ──────
 async function saveBPF(downloadAlso){
+  if(isReplaying){showToast('再生中は使えません');return;}
   showToast('保存中…');
   try{
-    const thumb = await genThumb();
-    const payload = await buildBPFPayload(thumb);
-    const fn = reiwaFn()+'.bpf';
-    // OPFSに保存（常時）
-    const saved = await saveBPFToOPFS(fn, payload);
-    if(saved) showToast('ギャラリーに保存しました');
-    // 外部ダウンロードも（ボタン長押し or downloadAlso=true）
+    const thumb=await genThumb();
+    const fn=reiwaFn()+'.bpf';
+    let payload;
+    if(typeof CompressionStream!=='undefined')payload=await buildBPF3(thumb); // v67: 全解像度 / チャンク単位 / 圧縮
+    else{
+      if(CW>4096||CH>4096)throw new Error('この環境では大サイズの保存に対応していません');
+      payload=await buildBPFPayload(thumb); // 旧形式 (圧縮ストリームが無い環境)
+    }
+    const saved=await saveBPFToOPFS(fn,payload);
+    if(saved)showToast('ギャラリーに保存しました');
     if(downloadAlso){
-      const blob=new Blob([payload],{type:'application/octet-stream'});
-      const url=URL.createObjectURL(blob);
-      const a=document.createElement('a');a.href=url;a.download=fn;
-      document.body.appendChild(a);a.click();document.body.removeChild(a);
-      setTimeout(()=>URL.revokeObjectURL(url),3000);
+      _downloadBlob(payload instanceof Blob?payload:new Blob([payload],{type:'application/octet-stream'}),fn);
       showToast('ファイルも書き出しました');
     }
   }catch(err){showToast('保存失敗: '+err.message);console.error(err);}

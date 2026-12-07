@@ -4,11 +4,16 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<link rel="manifest" href="data:application/manifest+json,{&quot;name&quot;:&quot;Inkstride&quot;,&quot;short_name&quot;:&quot;Inkstride&quot;,&quot;display&quot;:&quot;standalone&quot;,&quot;background_color&quot;:&quot;#0d0d14&quot;,&quot;theme_color&quot;:&quot;#0d0d14&quot;,&quot;icons&quot;:[{&quot;src&quot;:&quot;data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' fill='%230d0d14'/><text y='75' font-size='70'>✒️</text></svg>&quot;,&quot;sizes&quot;:&quot;any&quot;,&quot;type&quot;:&quot;image/svg+xml&quot;}]}">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<meta name="theme-color" content="#0d0d14">
 <meta name="apple-mobile-web-app-title" content="Inkstride">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<title>Inkstride v21r77</title>
+<title>Inkstride v21r81</title>
 <!--
+  v69 (段階2-2): 塗りつぶし/なげなわ・変形/定規を全解像度化. 塗りつぶし = スキャンライン + チャンク単位読み込み,
+       なげなわ = 範囲だけ読み出し + 多角形走査線マスク, 変形確定 = GPU メッシュ描画 (画面表示は縮小プレビュー), 定規 = 通常ストローク経路.
+       4096 超のガードを撤廃. 履歴 (領域差分) はそのまま使う.
   v68 (段階2-1): コマンド方式ヒストリー. 1 操作 = 1 コマンド (領域差分 / 逆操作). 全面キーフレームへの巻き戻しは廃止.
        レイヤー追加/削除/移動/設定/反転/結合/塗りつぶし/なげなわ/定規/ストロークを統一. 結合は GPU・チャンク対応.
        塗りつぶし/なげなわ/定規は 4096 超では未対応 (次の更新) のため明示的にガード.
@@ -496,7 +501,7 @@ input[type=range].native::-webkit-slider-thumb{-webkit-appearance:none;width:22p
     </div>
     <button id="ps-reset" style="width:100%;margin-top:6px;padding:6px;background:var(--sf2);border:1px solid var(--bd2);border-radius:6px;color:var(--tx2);font-size:11px;cursor:pointer;touch-action:manipulation">標準に戻す (1.0)</button>
   </div>
-  <div id="sz-ver">Inkstride v21r77<br>WebGL2 + bbox undo + Pointer Events<br>iPad / Apple Pencil 対応<br>© 2025 Claude / Anthropic</div>
+  <div id="sz-ver">Inkstride v21r81<br>WebGL2 + bbox undo + Pointer Events<br>iPad / Apple Pencil 対応<br>© 2025 Claude / Anthropic</div>
   <button id="sz-reset" style="width:100%;margin-top:6px;padding:8px;background:var(--sf2);border:1px solid var(--ora);border-radius:8px;color:var(--ora);font-size:11px;cursor:pointer;touch-action:manipulation">🔧 ブラシ・パレット設定をリセット</button>
 </div>
 <div class="toppanel" id="sv-panel">
@@ -627,7 +632,7 @@ input[type=range].native::-webkit-slider-thumb{-webkit-appearance:none;width:22p
 <div id="sel-hint">なげなわで範囲を描いてください</div>
 <!-- v52/v53/v54: 変形モード時のサブモード切替トグル. ツールボタン形式 (rtab スタイル).
      selState='transform' の時のみ表示. 位置は PEN タブの左隣 (画面右、 タブ幅分内側) -->
-<div id="xform-toggle" style="position:fixed;right:38px;top:calc(var(--sat) + 48px);z-index:280;display:none;flex-direction:column;gap:4px">
+<div id="xform-toggle" style="position:fixed;right:38px;top:calc(var(--sat) + 48px);z-index:400;display:none;flex-direction:column;gap:4px">
   <div id="xform-grid-btn" class="rtab xtog act">
     <div class="rtab-label">GRID</div>
   </div>
@@ -879,9 +884,21 @@ function switchTool(n){if(n===activeTool)return;saveToolState();activeTool=n;loa
 
 // ── スタビライザー ────────────────────────────────────────
 let stabBuf=[];
+let _noStab=false; // v69: 定規の直線は手振れ補正を使わない (端が縮まないように)
 function stabClear(){stabBuf=[];}
+function _drawRulerLine(sx0,sy0,sx1,sy1,f){
+  _noStab=true;
+  try{
+    snapshotBeforeStroke();
+    beginStroke(sx0,sy0,f);
+    _lastPressure=f;_lastRawPressure=f; // 筆圧の立ち上がり補間をかけず, 全長で一定の太さ・濃さにする
+    const n=Math.max(1,Math.ceil(Math.hypot(sx1-sx0,sy1-sy0)/2));
+    for(let i=1;i<=n;i++){const t=i/n;continueStroke(sx0+(sx1-sx0)*t,sy0+(sy1-sy0)*t,f);}
+    finishStroke('ruler');
+  }finally{_noStab=false;}
+}
 function stabAdd(pt){
-  const sLen=eraserOn?TOOLS.eraser.stab:stabLen; // v59
+  const sLen=_noStab?0:(eraserOn?TOOLS.eraser.stab:stabLen); // v59 / v69
   if(sLen<=0){stabBuf=[];return{x:pt.x,y:pt.y};}  // 手振れ補正OFF: 即時返す
   stabBuf.push({x:pt.x,y:pt.y});if(stabBuf.length>sLen)stabBuf.shift();
   const n=stabBuf.length;return{x:stabBuf.reduce((a,p)=>a+p.x,0)/n,y:stabBuf.reduce((a,p)=>a+p.y,0)/n};
@@ -1079,6 +1096,14 @@ void main(){
     }}
   o=acc/(n*n);
 }`;
+// v69: 選択範囲の変形確定用. 変形後の頂点 (キャンバス座標) と UV を受け取り, チャンクの FBO へ三角形を描く.
+const MESH_VS=`#version 300 es
+layout(location=0) in vec2 a_pos;layout(location=1) in vec2 a_uv;
+uniform vec2 u_origin;uniform vec2 u_size;out vec2 v_uv;
+void main(){vec2 p=(a_pos-u_origin)/u_size;gl_Position=vec4(p.x*2.0-1.0,1.0-p.y*2.0,0.0,1.0);v_uv=a_uv;}`;
+const MESH_FS=`#version 300 es
+precision highp float;in vec2 v_uv;uniform sampler2D u_tex;out vec4 o;
+void main(){o=texture(u_tex,v_uv);}`;
 const STROKE_BLIT_FS=`#version 300 es
 precision highp float;
 in vec2 v_uv;
@@ -1588,6 +1613,7 @@ function initWebGL(){
   PROG.ref=makeProgram(QUAD_VS,REF_FS);
   // v66: 変換シェーダーはコンパイルに失敗してもアプリ全体は起動させる (失敗時は拡大縮小/回転/画像配置だけ使えない)
   try{PROG.xf=makeProgram(QUAD_VS,XF_FS);}catch(e){console.error('xf shader',e);PROG.xf=null;}
+  try{PROG.mesh=makeProgram(MESH_VS,MESH_FS);}catch(e){console.error('mesh shader',e);PROG.mesh=null;} // v69
   initCompUniforms();
   brushVAO=gl.createVertexArray();gl.bindVertexArray(brushVAO);
   const qv=new Float32Array([-1,-1,1,-1,-1,1,-1,1,1,-1,1,1]);
@@ -2967,24 +2993,10 @@ function _replayFill(ev){
   eraserOn=ev.eraserOn;
   const cx=Math.round(ev.x*CW),cy=Math.round(ev.y*CH);
   if(cx<0||cx>=CW||cy<0||cy>=CH)return;
-  const rgba=readR8Full(l);
-  const glR=CH-1-cy;const oi=(glR*CW+cx)*4;
-  const tgtR=rgba[oi],tgtG=rgba[oi+1],tgtB=rgba[oi+2],tgtA=rgba[oi+3];
   const col=ev.layerColor||inkRGBA;
-  const[fr,fg,fb,fa]=ev.eraserOn?[0,0,0,0]:[Math.round(col[0]*255),Math.round(col[1]*255),Math.round(col[2]*255),255];
-  if(tgtR===fr&&tgtG===fg&&tgtB===fb&&tgtA===fa)return;
-  const visited=new Uint8Array(CW*CH);const stk=[cx,cy];visited[glR*CW+cx]=1;
-  while(stk.length>0){
-    const py=stk.pop(),px=stk.pop();const gr=CH-1-py;const pi=(gr*CW+px)*4;
-    rgba[pi]=fr;rgba[pi+1]=fg;rgba[pi+2]=fb;rgba[pi+3]=fa;
-    for(const[nx,ny]of[[px-1,py],[px+1,py],[px,py-1],[px,py+1]]){
-      if(nx<0||nx>=CW||ny<0||ny>=CH)continue;
-      const ni=(CH-1-ny)*CW+nx;if(visited[ni])continue;
-      const noi=ni*4;if(rgba[noi]!==tgtR||rgba[noi+1]!==tgtG||rgba[noi+2]!==tgtB||rgba[noi+3]!==tgtA)continue;
-      visited[ni]=1;stk.push(nx,ny);
-    }
-  }
-  writeR8Full(l,rgba);
+  let fr=0,fg=0,fb=0,fa=0;
+  if(!ev.eraserOn){fa=Math.round((col[3]!==undefined?col[3]:1)*255);fr=Math.round(col[0]*fa);fg=Math.round(col[1]*fa);fb=Math.round(col[2]*fa);}
+  _fillCore(l,cx,cy,ev.thresh||0,[fr,fg,fb,fa]); // v69: 実描画と同じエンジン
 }
 
 function _replayLayerProp(ev){
@@ -3056,10 +3068,6 @@ function _restoreKeyframeSnap(snap){
 // timeline は再生 (PLAY) 用のイベント記録として残し, コマンドは対応する timeline 範囲 [tlStart..tlEnd] を持つ.
 let _hist=[],_hpos=-1,_lassoTx=null;          // _hpos = 適用済みの最後のコマンド
 const HIST_MAX=500,HIST_BYTES_MAX=256*1024*1024;
-function _requireSingleChunk(op){
-  if(CW>CHUNK_SIZE||CH>CHUNK_SIZE){showToast(op+'は '+CHUNK_SIZE+' を超えるサイズには未対応です (次の更新で対応予定)');return false;}
-  return true;
-}
 function _tlTruncate(){ // undo 済みで残っている redo 側の timeline を捨てる (積む前に 1 回呼ぶ)
   if(_scr)return;
   if(timelinePos<timeline.length-1){
@@ -3316,7 +3324,7 @@ function _captureReplayBase(){
   replayBase=base;
 }
 function _scratchEnter(){
-  if(!replayBase||replayBase.CW0!==CW||replayBase.CH0!==CH)return false;
+  if(!replayBase||Math.abs(replayBase.CW0*CH-replayBase.CH0*CW)>1)return false; // v71: 縦横比が同じならサイズ変更後も再生可
   cancelSel();
   _scr={CW0:CW,CH0:CH,layers0:gLayers,active0:gActiveIdx,
         view0:{x:view.x,y:view.y,scale:view.scale,rot:view.rot},bg0:bgColor,flip0:flipState,
@@ -3710,6 +3718,7 @@ function layerWriteRect(layer,x,y,w,h,data){
     gl.texSubImage2D(gl.TEXTURE_2D,0,lx,glY,iw,ih,gl.RGBA,gl.UNSIGNED_BYTE,buf);
     gl.bindTexture(gl.TEXTURE_2D,null);
   }
+  scheduleDraw(); // v73: 書き込み直後に画面へ反映 (なげなわ取り出し直後に元の絵が残って見える問題)
 }
 // ----- GPU 変換 (拡大縮小 / 回転 / 画像配置) -----
 // A=[a00,a01,a10,a11], b=[bx,by]: dst→src. 各 src チャンクが覆う dst 画素 (画素中心が入るもの) を
@@ -3777,23 +3786,45 @@ function _transformLayer(layer,newW,newH,A,b){
   _deleteLayerGPU(layer);
   _installChunks(layer,chunks);
 }
+// v71: サイズ変更は取り消し可能. 旧サイズのチャンクを GPU に保持したまま新サイズを作り (コピーなし), undo/redo は両者の差し替えだけ.
+function _deleteChunkGrid(g){if(!g)return;for(const row of g)for(const c of row){try{if(c.tex)gl.deleteTexture(c.tex);if(c.fbo)gl.deleteFramebuffer(c.fbo);}catch(_){}c.tex=null;c.fbo=null;}}
+function _gridBytes(g){let b=0;for(const row of g)for(const c of row)if(c.tex)b+=c.cw*c.ch*4;return b;}
 function resizeCanvasTo(w,h){
   if(isReplaying){showToast('再生中は使えません');return;}
   const oldCW=CW,oldCH=CH;
   cancelSel();showToast('変換中…');
+  _tlTruncate();const t0=timeline.length;
   const A=[oldCW/w,0,0,oldCH/h],b=[0,0];
-  for(const l of gLayers)_transformLayer(l,w,h,A,b);
-  CW=w;CH=h;
-  _disposeAllStrokeDiffSnapshots();_resetTimeline(false);_resizeStrokeBuf();
-  // 下絵 (参照画像) もキャンバスに追従させる
+  const rec=[]; // {L, o: 旧チャンク群, n: 新チャンク群}
+  for(const l of gLayers){
+    const src=[];for(const row of _chunkGrid(l))for(const c of row)if(c.fbo&&c.tex)src.push(c);
+    const oldGrid=l.chunks||_chunkGrid(l);
+    const nGrid=_makeChunkGrid(w,h);
+    _xfRun(src,nGrid,w,h,CHUNK_SIZE,A,b,(rx,ry)=>_ensureGridChunk(nGrid,rx,ry));
+    _installChunks(l,nGrid);
+    rec.push({L:l,o:oldGrid,n:nGrid});
+  }
+  CW=w;CH=h;_resizeStrokeBuf();
   refTransform.cx*=w/oldCW;refTransform.cy*=h/oldCH;refTransform.scale*=w/oldCW;
-  // 画面上の見た目 (位置・大きさ・反転) は変えない: 表示倍率を割り戻す
   view.scale*=oldCW/w;applyView();
+  const swap=(toNew)=>{
+    const tw=toNew?w:oldCW,th=toNew?h:oldCH;
+    cancelSel();
+    for(const r of rec)_installChunks(r.L,toNew?r.n:r.o);
+    const pw=CW,ph=CH;CW=tw;CH=th;_resizeStrokeBuf();
+    refTransform.cx*=tw/pw;refTransform.cy*=th/ph;refTransform.scale*=tw/pw;
+    view.scale*=pw/tw;applyView();
+    document.getElementById('sz-cur').textContent=CW+'×'+CH;
+    document.querySelectorAll('.sz-opt').forEach(o=>o.classList.toggle('cur',+o.dataset.w===CW&&+o.dataset.h===CH));
+  };
+  let ob=0;for(const r of rec)ob+=_gridBytes(r.o);
+  _histPush({kind:'resize',label:'サイズ変更',tlStart:t0,tlEnd:Math.max(t0,timeline.length-1),bytes:ob,
+    undo(){swap(false);},redo(){swap(true);},
+    dispose(){for(const r of rec)_deleteChunkGrid(this.state==='undone'?r.n:r.o);}});
+  // v71: 履歴も再生用タイムラインも維持する (旧: リセットしていた). 再生は縦横比が同じ間は基準状態をそのまま使える.
   renderLayers();scheduleDraw();
-  document.getElementById('sz-cur').textContent=CW+'×'+CH;
-  document.querySelectorAll('.sz-opt').forEach(o=>o.classList.toggle('cur',+o.dataset.w===CW&&+o.dataset.h===CH));
   szPanel.classList.remove('open');
-  setTimeout(()=>{lastCaptureTime=0;captureNow('canvas_resize');showToast(`${CW}×${CH} に変換完了`);},0);
+  showToast(`${CW}×${CH} に変換完了 (元に戻せます)`);
 }
 // ----- 画像読み込み (新規レイヤーへ. 透過を保持, 全解像度) -----
 async function importImageAsLayer(file){
@@ -3836,7 +3867,11 @@ async function importImageAsLayer(file){
 // ----- 縮小描画 (サムネイル用): 縮小率 8 倍以下の段階に分けてボックスフィルタで縮小 -----
 function _renderLayerSmall(layer,w,h){
   const src=[];for(const row of _chunkGrid(layer))for(const c of row)if(c.fbo&&c.tex)src.push(c);
-  let cur=src,curW=CW,curH=CH;const temps=[];
+  return _reduceChunks(src,CW,CH,w,h);
+}
+// チャンク (または 1 枚のテクスチャ) 群を w×h へ縮小. 1 段あたり 8 倍以下の段階に分けてボックスフィルタ. 結果は GL 配置 (下原点) の {tex,fbo}.
+function _reduceChunks(srcChunks,srcW,srcH,w,h){
+  let cur=srcChunks,curW=srcW,curH=srcH;const temps=[];
   const mk=(tw,th)=>{const tex=makeRGBATexture(tw,th),fbo=makeFBO(tex);return {tex,fbo,ox:0,oy:0,cw:tw,ch:th};};
   let t=null;
   for(let guard=0;guard<6;guard++){
@@ -3979,6 +4014,7 @@ function debouncedUpdateThumbs(){
 
 // ── セレクション ────────────────────────────────────────────
 let selState=null,lassoPath=[],origLassoPath=[];
+let selTex=null; // v69: 選択内容 (全解像度, 乗算済み RGBA, 上原点) の GL テクスチャ. selImg は画面表示用の縮小プレビュー
 // v52: 変形サブモード — 'grid' = 矩形ハンドルでスケール/回転 (旧来), 'warp' = 8 ハンドル自由変形.
 // ワープ変形は 4 頂点 + 4 辺中点を個別操作してパース補正等に使う (Photoshop の「ゆがみ」相当).
 let transformMode='grid';
@@ -4210,8 +4246,12 @@ function _bicubicMeshPt(gridFn, u, v){
   if(cj>=4)cj=3; if(cj<0)cj=0;
   const tu=fu-ci, tv=fv-cj;
   function gp(r,c){
-    const rc=Math.max(0,Math.min(4,r)), cc=Math.max(0,Math.min(4,c));
-    return gridFn(rc,cc);
+    // v69: 範囲外の制御点は端点の複製ではなく線形に延長する (複製だと, 変形なしでも端の区間が最大 0.5px 歪んでいた)
+    if(r<0){const a=gp(0,c),b=gp(1,c);return {x:2*a.x-b.x,y:2*a.y-b.y};}
+    if(r>4){const a=gp(4,c),b=gp(3,c);return {x:2*a.x-b.x,y:2*a.y-b.y};}
+    if(c<0){const a=gp(r,0),b=gp(r,1);return {x:2*a.x-b.x,y:2*a.y-b.y};}
+    if(c>4){const a=gp(r,4),b=gp(r,3);return {x:2*a.x-b.x,y:2*a.y-b.y};}
+    return gridFn(r,c);
   }
   // u 方向に 4 行を補間
   const rows=[];
@@ -4291,12 +4331,18 @@ function drawWarpHomographic(ctx,src,srcW,srcH,subdivN,screenSpace){
 }
 let _smoothSubPreview=8; // プレビュー描画解像度 (drawSelOv で使用)
 const _smoothSubFinal=32; // 確定時の高品質解像度
+// v73: GRID/WARP トグルの表示と選択状態を selState/transformMode に同期する (確定・キャンセル時にも必ず呼ぶ)
+function _syncXformToggle(){
+  const tgl=document.getElementById('xform-toggle');
+  if(tgl)tgl.style.display=(selState==='transform')?'flex':'none';
+  const gb=document.getElementById('xform-grid-btn'),wb=document.getElementById('xform-warp-btn');
+  if(gb&&wb){gb.classList.toggle('act',transformMode!=='warp');wb.classList.toggle('act',transformMode==='warp');}
+}
 function setSelState(s){
   selState=s;
   const btn=document.getElementById('sel-btn');if(btn)btn.className='bottomleftbtn';
   // v52: 変形モード時のみトグルバーを表示
-  const tgl=document.getElementById('xform-toggle');
-  if(tgl)tgl.style.display=(s==='transform')?'flex':'none';
+  _syncXformToggle();
   if(s==='lasso'){btn.classList.add('lasso');setSelHint('なげなわで範囲を描いてください');}
   else if(s==='transform'){btn.classList.add('transform');setSelHint(transformMode==='warp'?'4 角 + 4 辺で自由変形':'ハンドルでスケール/回転');}
   else setSelHint(null);
@@ -4323,131 +4369,154 @@ function _setTransformMode(m){
   if(gb)gb.addEventListener('pointerdown',e=>{e.preventDefault();e.stopPropagation();_setTransformMode('grid');});
   if(wb)wb.addEventListener('pointerdown',e=>{e.preventDefault();e.stopPropagation();_setTransformMode('warp');});
 })();
-function readR8Full(l){const buf=new Uint8Array(CW*CH*4);gl.bindFramebuffer(gl.READ_FRAMEBUFFER,l.fbo);gl.readPixels(0,0,CW,CH,gl.RGBA,gl.UNSIGNED_BYTE,buf);gl.bindFramebuffer(gl.READ_FRAMEBUFFER,null);return buf;}
-function writeR8Full(l,rgba){gl.bindTexture(gl.TEXTURE_2D,l.tex);gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,CW,CH,gl.RGBA,gl.UNSIGNED_BYTE,rgba);gl.bindTexture(gl.TEXTURE_2D,null);scheduleDraw();}
+// 多角形 (なげなわ) をマスクにする: 非ゼロ巻き数の走査線. 画素中心が内側なら 1. canvas 2D を使わないので大きな範囲でも使える.
+function _rasterizePolygon(path,bx,by,bw,bh){
+  const mask=new Uint8Array(bw*bh),n=path.length,xs=new Float64Array(n),ys=new Float64Array(n);
+  for(let i=0;i<n;i++){xs[i]=path[i].x;ys[i]=path[i].y;}
+  const cr=[];
+  for(let y=0;y<bh;y++){
+    const yc=by+y+0.5;cr.length=0;
+    for(let i=0;i<n;i++){
+      const j=(i+1)%n,y0=ys[i],y1=ys[j];
+      if(y0===y1)continue;
+      if(yc<Math.min(y0,y1)||yc>=Math.max(y0,y1))continue;
+      cr.push([xs[i]+(yc-y0)*(xs[j]-xs[i])/(y1-y0),y1>y0?1:-1]);
+    }
+    if(cr.length<2)continue;
+    cr.sort((a,b)=>a[0]-b[0]);
+    let w=0;
+    for(let k=0;k<cr.length-1;k++){
+      w+=cr[k][1];
+      if(w!==0){
+        const xa=Math.max(0,Math.ceil(cr[k][0]-bx-0.5)),xb=Math.min(bw,Math.ceil(cr[k+1][0]-bx-0.5));
+        for(let x=xa;x<xb;x++)mask[y*bw+x]=1;
+      }
+    }
+  }
+  return mask;
+}
+function _uploadSelTex(sel,w,h){
+  const tex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,tex);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,w,h,0,gl.RGBA,gl.UNSIGNED_BYTE,sel);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+  gl.generateMipmap(gl.TEXTURE_2D); // 縮小して貼る時の画質
+  gl.bindTexture(gl.TEXTURE_2D,null);
+  return tex;
+}
+// 画面表示用の縮小プレビュー (長辺 2048 以下. canvas 2D はこれを使って変形を見せる. 確定は全解像度のテクスチャから GPU で行う)
+function _selPreviewCanvas(sel,bw,bh){
+  const k=Math.min(1,2048/Math.max(bw,bh));
+  let pw=bw,ph=bh,data=sel;
+  if(k<1){
+    pw=Math.max(1,Math.round(bw*k));ph=Math.max(1,Math.round(bh*k));
+    const t=_reduceChunks([{tex:selTex,ox:0,oy:0,cw:bw,ch:bh,topDown:true}],bw,bh,pw,ph);
+    const gl2=new Uint8Array(pw*ph*4);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER,t.fbo);gl.readPixels(0,0,pw,ph,gl.RGBA,gl.UNSIGNED_BYTE,gl2);gl.bindFramebuffer(gl.READ_FRAMEBUFFER,null);
+    _disposeSmall(t);
+    data=new Uint8Array(pw*ph*4);
+    for(let r=0;r<ph;r++)data.set(gl2.subarray((ph-1-r)*pw*4,(ph-r)*pw*4),r*pw*4); // GL 配置 → 上原点
+  }
+  const cv=document.createElement('canvas');cv.width=pw;cv.height=ph;
+  const img=new Uint8ClampedArray(pw*ph*4);
+  for(let i=0;i<pw*ph;i++){
+    const o=i*4,a=data[o+3];if(!a)continue;const m=255/a;
+    img[o]=Math.min(255,Math.round(data[o]*m));img[o+1]=Math.min(255,Math.round(data[o+1]*m));img[o+2]=Math.min(255,Math.round(data[o+2]*m));img[o+3]=a; // 乗算済み → straight
+  }
+  cv.getContext('2d').putImageData(new ImageData(img,pw,ph),0,0);
+  return cv;
+}
+function _dropSelTex(){if(selTex){try{gl.deleteTexture(selTex);}catch(_){}selTex=null;}}
+// 変形後の頂点 (x,y,u,v ×6/セル) を, 範囲と交差する各チャンクへ描く (乗算済み src-over).
+function _drawSelMesh(layer,verts,tex){
+  if(!PROG.mesh)throw new Error('変形シェーダーを初期化できませんでした (この環境では使えません)');
+  let x0=Infinity,y0=Infinity,x1=-Infinity,y1=-Infinity;
+  for(let i=0;i<verts.length;i+=4){const x=verts[i],y=verts[i+1];if(x<x0)x0=x;if(x>x1)x1=x;if(y<y0)y0=y;if(y>y1)y1=y;}
+  const vao=gl.createVertexArray(),buf=gl.createBuffer();
+  gl.bindVertexArray(vao);gl.bindBuffer(gl.ARRAY_BUFFER,buf);gl.bufferData(gl.ARRAY_BUFFER,verts,gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,2,gl.FLOAT,false,16,0);
+  gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,2,gl.FLOAT,false,16,8);
+  gl.useProgram(PROG.mesh);gl.uniform1i(ul(PROG.mesh,'u_tex'),0);
+  gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,tex);
+  gl.enable(gl.BLEND);gl.blendEquation(gl.FUNC_ADD);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+  const grid=_chunkGrid(layer);
+  for(let ry=0;ry<grid.length;ry++)for(let rx=0;rx<grid[ry].length;rx++){
+    let c=grid[ry][rx];
+    if(c.ox>x1||c.ox+c.cw<x0||c.oy>y1||c.oy+c.ch<y0)continue;
+    if(!c.fbo)c=_ensureChunk(layer,rx,ry);
+    if(!c||!c.fbo)continue;
+    gl.bindFramebuffer(gl.FRAMEBUFFER,c.fbo);gl.viewport(0,0,c.cw,c.ch);
+    gl.uniform2f(ul(PROG.mesh,'u_origin'),c.ox,c.oy);gl.uniform2f(ul(PROG.mesh,'u_size'),c.cw,c.ch);
+    gl.drawArrays(gl.TRIANGLES,0,verts.length/4);
+  }
+  gl.disable(gl.BLEND);gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.bindVertexArray(null);
+  gl.deleteBuffer(buf);gl.deleteVertexArray(vao);
+}
 async function execLasso(){
   const l=gLayers[gActiveIdx];if(!l||lassoPath.length<3){lassoPath=[];setSelState(null);return;}
-  if(!_requireSingleChunk('なげなわ')){lassoPath=[];setSelState(null);return;} // v68: 4096 以下のみ (次の更新で全解像度化)
-  captureNow();
+  captureNow(); // 再生用 (4096 以下のみ)
   const xs=lassoPath.map(p=>p.x),ys=lassoPath.map(p=>p.y);
   let bx=Math.max(0,Math.floor(Math.min(...xs))),by=Math.max(0,Math.floor(Math.min(...ys)));
   let bw=Math.min(CW-bx,Math.ceil(Math.max(...xs))-bx+1),bh=Math.min(CH-by,Math.ceil(Math.max(...ys))-by+1);
   if(bw<4||bh<4){lassoPath=[];setSelState(null);showToast('選択範囲が小さすぎます');return;}
+  if(bw>GPU_MAX_TEX_SIZE||bh>GPU_MAX_TEX_SIZE){lassoPath=[];setSelState(null);showToast('選択範囲が大きすぎます');return;}
   selBBox={x:bx,y:by,w:bw,h:bh};origLassoPath=[...lassoPath];
-
-  const r8rgba=readR8Full(l); // RGBA: 4 bytes per pixel (alpha = ink presence)
-  const[ir,ig,ib]=[Math.round(l.color[0]*255),Math.round(l.color[1]*255),Math.round(l.color[2]*255)];
-
-  // マスク（bbox内のみ）
-  const mc=document.createElement('canvas');mc.width=bw;mc.height=bh;
-  const mctx=mc.getContext('2d');mctx.fillStyle='#fff';mctx.beginPath();
-  lassoPath.forEach((p,i)=>{i?mctx.lineTo(p.x-bx,p.y-by):mctx.moveTo(p.x-bx,p.y-by);});mctx.closePath();mctx.fill();
-  const maskData=mctx.getImageData(0,0,bw,bh).data;
-  await new Promise(r=>setTimeout(r,0));
-
-  const selRGBA=new Uint8ClampedArray(bw*bh*4);
-  for(let row=0;row<bh;row++){
-    const srcRow=CH-1-(by+row);
-    for(let col=0;col<bw;col++){
-      const inMask=maskData[(row*bw+col)*4+3]>127;
-      const pi=(srcRow*CW+(bx+col))*4;
-      const rawA=r8rgba[pi+3];
-      const hasInk=inMask&&rawA>8;
-      const oi=(row*bw+col)*4;
-      if(hasInk){
-        // un-premultiply for canvas (putImageData expects straight alpha)
-        const fa=rawA/255;
-        selRGBA[oi]  =fa>0.001?Math.min(255,Math.round(r8rgba[pi]  /fa)):0;
-        selRGBA[oi+1]=fa>0.001?Math.min(255,Math.round(r8rgba[pi+1]/fa)):0;
-        selRGBA[oi+2]=fa>0.001?Math.min(255,Math.round(r8rgba[pi+2]/fa)):0;
-        selRGBA[oi+3]=rawA;
-      } else {selRGBA[oi]=selRGBA[oi+1]=selRGBA[oi+2]=selRGBA[oi+3]=0;}
-    }
+  await _tick();
+  // v69: 選択範囲の矩形だけを読み出す (レイヤー全面は読まない). マスク内を選択内容へコピーし, 元の場所はマスク内を消去する.
+  const mask=_rasterizePolygon(lassoPath,bx,by,bw,bh);
+  const reg=layerReadRect(l,bx,by,bw,bh),sel=new Uint8Array(bw*bh*4);
+  for(let i=0;i<bw*bh;i++){
+    if(!mask[i])continue;
+    const o=i*4;
+    if(reg[o+3]>8){sel[o]=reg[o];sel[o+1]=reg[o+1];sel[o+2]=reg[o+2];sel[o+3]=reg[o+3];}
+    reg[o]=reg[o+1]=reg[o+2]=reg[o+3]=0;
   }
-  const ec=document.createElement('canvas');ec.width=bw;ec.height=bh;
-  ec.getContext('2d').putImageData(new ImageData(selRGBA,bw,bh),0,0);
-  selImg=ec;
-  await new Promise(r=>setTimeout(r,0));
-
-  // レイヤーからマスク部分を消去（RGBA）
-  const clr=new Uint8Array(r8rgba);
-  for(let row=0;row<bh;row++){
-    const fboR=CH-1-(by+row);
-    for(let col=0;col<bw;col++){
-      if(maskData[(row*bw+col)*4+3]>127){
-        const pi=(fboR*CW+(bx+col))*4;
-        clr[pi]=clr[pi+1]=clr[pi+2]=clr[pi+3]=0;
-      }
-    }
-  }
-  _abortLassoTx();_lassoTx=_txBegin(l,'なげなわ');_txStash(_lassoTx,l,{x:bx,y:by,w:bw,h:bh}); // v68: 取り出す前の元の内容を保存
-  writeR8Full(l,clr);
+  _abortLassoTx();_lassoTx=_txBegin(l,'なげなわ');_txStash(_lassoTx,l,selBBox); // 取り出す前の元の内容を保存
+  layerWriteRect(l,bx,by,bw,bh,reg);
+  _dropSelTex();selTex=_uploadSelTex(sel,bw,bh);selImg=_selPreviewCanvas(sel,bw,bh);
   selTx={cx:bx+bw/2,cy:by+bh/2,rot:0,sx:1,sy:1};lassoPath=[];initMesh();initWarpHandles();transformMode='grid';setSelState('transform');
 }
 async function commitTransform(){
-  if(!selImg||!selBBox||!selTx){
-    // 状態が不正でも確実にリセット
-    try{_abortLassoTx();}catch(e){}
+  const resetSel=()=>{
     selState=null;selBBox=null;selImg=null;selTx=null;meshPts=null;warpHandles=null;transformMode="grid";selHandle=null;selPrevPt=null;origLassoPath=[];
-    const _sb=document.getElementById('sel-btn');if(_sb){_sb.className='bottomleftbtn';};setSelHint(null);drawSelOv();
-    return;
+    _dropSelTex();
+    const _sb=document.getElementById('sel-btn');if(_sb){_sb.className='bottomleftbtn';};_syncXformToggle();setSelHint(null);drawSelOv();
+  };
+  if(!selImg||!selBBox||!selTx||!selTex){try{_abortLassoTx();}catch(e){}resetSel();return;}
+  // 取り出したレイヤーへ戻す (途中でアクティブレイヤーを変えても別レイヤーへ入らない)
+  const l=(_lassoTx&&gLayers.find(x=>x.id===_lassoTx.layerId))||gLayers[gActiveIdx];
+  if(!l){try{_abortLassoTx();}catch(e){}resetSel();return;}
+  const {cx,cy,rot,sx,sy}=selTx,N=32,bw=selBBox.w,bh=selBBox.h;
+  // v69: 変形後の格子点 (キャンバス座標) を作り, 全解像度のテクスチャを GPU でレイヤーへ描く
+  const P=(u,v)=>{
+    if(transformMode==='warp'&&warpHandles)return _warpPtAtUV(u,v);
+    if(meshPts)return _bicubicMeshPt((r,c)=>meshPtW(r,c),u,v);
+    const lx=(u-0.5)*bw*sx,ly=(v-0.5)*bh*sy,co=Math.cos(rot),si=Math.sin(rot);
+    return {x:co*lx-si*ly+cx,y:si*lx+co*ly+cy};
+  };
+  const grid=[];let gx0=1e9,gy0=1e9,gx1=-1e9,gy1=-1e9;
+  for(let j=0;j<=N;j++)for(let i=0;i<=N;i++){
+    const p=P(i/N,j/N);grid.push(p);
+    if(p.x<gx0)gx0=p.x;if(p.x>gx1)gx1=p.x;if(p.y<gy0)gy0=p.y;if(p.y>gy1)gy1=p.y;
   }
-  // v68: 取り出したレイヤーへ戻す (途中でアクティブレイヤーを変えても別レイヤーへ入らない)
-  const l=(_lassoTx&&gLayers.find(x=>x.id===_lassoTx.layerId))||gLayers[gActiveIdx];if(!l){selState=null;try{_abortLassoTx();}catch(e){}const _sb=document.getElementById('sel-btn');if(_sb){_sb.className='bottomleftbtn';};drawSelOv();return;}
-  const{cx,cy,rot,sx,sy}=selTx;
-
-  // 変形後の選択内容を描画するキャンバス（full-size）
-  const tc=document.createElement('canvas');tc.width=CW;tc.height=CH;const tctx=tc.getContext('2d');
-  await new Promise(r=>setTimeout(r,0));
-
-  if(transformMode==='warp' && warpHandles){
-    // v53: 確定時はホモグラフィ直接計算 + 16x16 で高品質.
-    drawWarpHomographic(tctx,selImg,selBBox.w,selBBox.h,16,false);
-  } else if(meshPts){
-    drawMeshWarp(tctx,selImg,selBBox.w,selBBox.h,(r,c)=>meshPtW(r,c),_smoothSubFinal);
-  }else{
-    tctx.save();tctx.translate(cx,cy);tctx.rotate(rot);tctx.scale(sx,sy);tctx.drawImage(selImg,-selBBox.w/2,-selBBox.h/2,selBBox.w,selBBox.h);tctx.restore();
+  const verts=new Float32Array(N*N*6*4);let o=0;
+  const pv=(p,i,j)=>{verts[o++]=p.x;verts[o++]=p.y;verts[o++]=i/N;verts[o++]=j/N;};
+  for(let j=0;j<N;j++)for(let i=0;i<N;i++){
+    const a=grid[j*(N+1)+i],b=grid[j*(N+1)+i+1],c=grid[(j+1)*(N+1)+i],d=grid[(j+1)*(N+1)+i+1];
+    pv(a,i,j);pv(b,i+1,j);pv(c,i,j+1);pv(b,i+1,j);pv(d,i+1,j+1);pv(c,i,j+1);
   }
-  await new Promise(r=>setTimeout(r,0));
-
-  // RGBA: 変形キャンバスからRGBAを取得してレイヤーに合成（Porter-Duff src-over）
-  const imgData=tctx.getImageData(0,0,CW,CH).data;
-  await new Promise(r=>setTimeout(r,0));
-  const curRGBA=readR8Full(l);
-  let cb0=1e9,cb1=-1,rb0=1e9,rb1=-1;
-  // curRGBAはpre-multiplied alpha。src-over合成のためun-premultして直接Alpha合成
-  for(let row=0;row<CH;row++){
-    const dstRow=CH-1-row;
-    for(let col=0;col<CW;col++){
-      const si=(row*CW+col)*4, di=(dstRow*CW+col)*4;
-      const sa=imgData[si+3]/255; // straight alpha from canvas
-      if(sa<0.004)continue;
-      if(col<cb0)cb0=col;if(col>cb1)cb1=col;if(row<rb0)rb0=row;if(row>rb1)rb1=row; // v68: 変形後の範囲
-      const da=curRGBA[di+3]/255; // pre-mult alpha stored
-      // un-premultiply dst
-      const dr=da>0.001?curRGBA[di]/da:0;
-      const dg=da>0.001?curRGBA[di+1]/da:0;
-      const db=da>0.001?curRGBA[di+2]/da:0;
-      // src-over (straight alpha)
-      const oa=sa+da*(1-sa);
-      const or2=sa>0?(imgData[si]*sa+dr*da*(1-sa))/oa:dr;
-      const og=sa>0?(imgData[si+1]*sa+dg*da*(1-sa))/oa:dg;
-      const ob=sa>0?(imgData[si+2]*sa+db*da*(1-sa))/oa:db;
-      // store pre-multiplied
-      curRGBA[di]=Math.round(or2*oa);curRGBA[di+1]=Math.round(og*oa);
-      curRGBA[di+2]=Math.round(ob*oa);curRGBA[di+3]=Math.round(oa*255);
-    }
-  }
-  const xr=(cb1>=cb0)?{x:cb0,y:rb0,w:cb1-cb0+1,h:rb1-rb0+1}:null;
-  if(_lassoTx&&xr)_txStash(_lassoTx,l,xr); // 描き込み前 (取り出し後) の状態も保存. 復元は新しい順なので元の内容が最後に戻る
-  writeR8Full(l,curRGBA);
-  if(_lassoTx){const _tx=_lassoTx;_lassoTx=null;_txCommit(_tx,l,xr,'なげなわ変形');}
-  selState=null;selBBox=null;selImg=null;selTx=null;meshPts=null;warpHandles=null;transformMode="grid";selHandle=null;selPrevPt=null;origLassoPath=[];
-  const _sb=document.getElementById('sel-btn');if(_sb){_sb.className='bottomleftbtn';};setSelHint(null);drawSelOv();scheduleDraw();renderLayers();
+  const xr={x:Math.floor(gx0)-1,y:Math.floor(gy0)-1,w:Math.ceil(gx1-gx0)+3,h:Math.ceil(gy1-gy0)+3};
+  try{
+    if(_lassoTx)_txStash(_lassoTx,l,xr); // 描き込み前 (取り出し後) の状態も保存. 復元は新しい順なので元の内容が最後に戻る
+    _drawSelMesh(l,verts,selTex);
+    if(_lassoTx){const _tx=_lassoTx;_lassoTx=null;_txCommit(_tx,l,xr,'なげなわ変形');}
+  }catch(err){console.error(err);showToast('変形エラー: '+err.message);return;}
+  resetSel();scheduleDraw();renderLayers();
   setTimeout(captureNow,0);showToast('変形確定');
 }
-function cancelSel(){try{_abortLassoTx();}catch(e){_lassoTx=null;console.warn(e);} // v68
-  selState=null;selBBox=null;selImg=null;selTx=null;meshPts=null;warpHandles=null;transformMode="grid";selHandle=null;selPrevPt=null;origLassoPath=[];lassoPath=[];const _sb=document.getElementById('sel-btn');if(_sb){_sb.className='bottomleftbtn';};setSelHint(null);drawSelOv();}
+function cancelSel(){try{_abortLassoTx();}catch(e){_lassoTx=null;console.warn(e);}
+  selState=null;selBBox=null;selImg=null;selTx=null;meshPts=null;warpHandles=null;transformMode="grid";selHandle=null;selPrevPt=null;origLassoPath=[];lassoPath=[];_dropSelTex();const _sb=document.getElementById('sel-btn');if(_sb){_sb.className='bottomleftbtn';};_syncXformToggle();setSelHint(null);drawSelOv();scheduleDraw();}
+
 function drawSelOv(){
   sovCtx.clearRect(0,0,selOv.width,selOv.height);
   if(selState==='lasso'&&lassoPath.length>1){sovCtx.save();sovCtx.strokeStyle='#5b9cf6';sovCtx.lineWidth=2;sovCtx.setLineDash([5,4]);sovCtx.beginPath();lassoPath.forEach((p,i)=>{const sp=canvasToScreen(p.x,p.y);i?sovCtx.lineTo(sp.x,sp.y):sovCtx.moveTo(sp.x,sp.y);});sovCtx.stroke();sovCtx.restore();}
@@ -4461,7 +4530,7 @@ function drawSelOv(){
     if(transformMode==='warp' && warpHandles){
       // ワープ変形: 4 角 + 4 辺中点ハンドル. 4 辺は常に直線.
       // ホモグラフィなので 4x4 サブディビジョン (= 32 三角形) で十分滑らか.
-      drawWarpHomographic(sovCtx,selImg,selBBox.w,selBBox.h,4,true);
+      drawWarpHomographic(sovCtx,selImg,selImg.width,selImg.height,4,true);
       const W=warpHandles;
       const sTL=canvasToScreen(W.TL.x,W.TL.y),sTR=canvasToScreen(W.TR.x,W.TR.y);
       const sBR=canvasToScreen(W.BR.x,W.BR.y),sBL=canvasToScreen(W.BL.x,W.BL.y);
@@ -4489,7 +4558,7 @@ function drawSelOv(){
       drawHandle(sTM,false); drawHandle(sRM,false); drawHandle(sBM,false); drawHandle(sLM,false);
     } else {
       // グリッド変形 (旧来): 矩形枠 + 8 ハンドル + 回転ハンドル + 5x5 メッシュ
-      drawMeshWarp(sovCtx,selImg,selBBox.w,selBBox.h,(r,c)=>meshPtS(r,c),4);
+      drawMeshWarp(sovCtx,selImg,selImg.width,selImg.height,(r,c)=>meshPtS(r,c),4);
       const H=getHandles(),corners=[H.TL,H.TR,H.BR,H.BL];sovCtx.save();sovCtx.strokeStyle='#f97316';sovCtx.lineWidth=1.5;sovCtx.setLineDash([6,3]);sovCtx.beginPath();corners.forEach((p,i)=>i?sovCtx.lineTo(p.x,p.y):sovCtx.moveTo(p.x,p.y));sovCtx.closePath();sovCtx.stroke();sovCtx.setLineDash([2,3]);sovCtx.strokeStyle='#f97316';sovCtx.beginPath();sovCtx.moveTo(H.TC.x,H.TC.y);sovCtx.lineTo(H.ROT.x,H.ROT.y);sovCtx.stroke();sovCtx.restore();
       ['TL','TC','TR','ML','MR','BL','BC','BR'].forEach(n=>{const p=H[n];if(!p)return;sovCtx.save();sovCtx.fillStyle='#fff';sovCtx.strokeStyle='#f97316';sovCtx.lineWidth=1.5;sovCtx.beginPath();sovCtx.rect(p.x-7,p.y-7,14,14);sovCtx.fill();sovCtx.stroke();sovCtx.restore();});
       const rp=H.ROT;sovCtx.save();sovCtx.fillStyle='#fff';sovCtx.strokeStyle='#f97316';sovCtx.lineWidth=2;sovCtx.beginPath();sovCtx.arc(rp.x,rp.y,9,0,Math.PI*2);sovCtx.fill();sovCtx.stroke();sovCtx.restore();
@@ -4602,7 +4671,7 @@ document.addEventListener('pointerdown',function(e){
     return;
   }
   // 定規モード
-  if(rulerMode>0){snapshotBeforeStroke();if(_recStroke)_recStroke.tool='ruler';rulerStart=screenToCanvas(e.clientX,e.clientY);rulerPreviewPt={x:e.clientX,y:e.clientY};drawSelOv();return;}
+  if(rulerMode>0){rulerStart=screenToCanvas(e.clientX,e.clientY);rulerPreviewPt={x:e.clientX,y:e.clientY};drawSelOv();return;}
   updPRC(e.clientX,e.clientY,e.pressure);schedulePanelAutoClose();
   // ペン開始時: 指ナビの「派生状態」だけリセットし, ftouches 自体は保持する.
   // v21 rev13 修正: ftouches.clear() を呼ぶと, 物理的に画面に触れている指の
@@ -4750,15 +4819,9 @@ document.addEventListener('pointerup',function(e){
       const snapC={x:rulerStart.x+Math.cos(snap45)*dist,y:rulerStart.y+Math.sin(snap45)*dist};
       const sp=canvasToScreen(snapC.x,snapC.y);endSX=sp.x;endSY=sp.y;
     }
-    if(!_requireSingleChunk('定規')){rulerStart=null;rulerPreviewPt=null;drawSelOv();activePenId=null;penId=null;return;} // v68
-    const endPt=screenToCanvas(endSX,endSY);
-    const d=Math.max(1,calcD(e.pressure||0.5,false));
-    // v68: 定規の線も 1 操作として戻せるよう, 描く前の範囲を保存する
-    const _lay=gLayers[gActiveIdx];let _rtx=null;
-    if(_lay&&_recStroke){_rtx=_txBegin(_lay,'定規');const pad=d/2+3;_txStash(_rtx,_lay,{x:Math.min(rulerStart.x,endPt.x)-pad,y:Math.min(rulerStart.y,endPt.y)-pad,w:Math.abs(endPt.x-rulerStart.x)+2*pad,h:Math.abs(endPt.y-rulerStart.y)+2*pad});}
-    queueLine(rulerStart.x,rulerStart.y,endPt.x,endPt.y,d);flushBrush();
-    if(_rtx){const dd=_txDiff(_rtx,_lay,null);if(dd)_recStroke._bboxDiff=dd;}
-    _commitRecStroke([{x:rulerStart.x,y:rulerStart.y,d},{x:endPt.x,y:endPt.y,d}]);
+    // v69: 直線も通常のストロークと同じ経路で描く (ストロークバッファ → チャンクへ確定. 筆圧設定・形状・消しゴム・履歴・再生がそのまま使える)
+    const s0=canvasToScreen(rulerStart.x,rulerStart.y);
+    _drawRulerLine(s0.x,s0.y,endSX,endSY,(e.pressure&&e.pressure>0)?e.pressure:0.5);
     rulerStart=null;rulerPreviewPt=null;drawSelOv();
     activePenId=null;penId=null;return;
   }
@@ -4966,7 +5029,8 @@ function _clearEyedropMode(){
     if(typeof syncEyedrBtn==='function')syncEyedrBtn();
   }
 }
-makeDraggableBtn(document.getElementById('flip-btn'),window.innerHeight*.35,()=>{_clearFillMode();_clearEyedropMode();const _of=flipState;_tlTruncate();const _t0=timeline.length;flipState=!_of;_rec({type:'flip',state:flipState});_histPush({kind:'flip',label:'反転',tlStart:_t0,tlEnd:Math.max(_t0,timeline.length-1),bytes:0,undo(){flipState=_of;syncFlipBtn();applyView();},redo(){flipState=!_of;syncFlipBtn();applyView();}});syncFlipBtn();applyView();showToast(flipState?'左右反転 ON':'反転解除');});
+// v70: FLIP は表示のみ (view変換). 履歴・タイムラインに記録しない (ズーム/スクロールと同じ扱い).
+makeDraggableBtn(document.getElementById('flip-btn'),window.innerHeight*.35,()=>{_clearFillMode();_clearEyedropMode();flipState=!flipState;syncFlipBtn();applyView();saveState();showToast(flipState?'左右反転 ON':'反転解除');});
 const colorBtn=document.getElementById('color-btn');
 makeDraggableFreeBtn(colorBtn,window.innerWidth-80,window.innerHeight*.80,()=>{
   _clearFillMode();
@@ -6083,17 +6147,40 @@ function rotateCanvas90CW(){
   if(isReplaying){showToast('再生中は使えません');return;}
   cancelSel();showToast('キャンバス回転中…');
   const oldCW=CW,oldCH=CH,newW=oldCH,newH=oldCW;
+  _tlTruncate();const t0=timeline.length;
   // 時計回り: 元 (x,y) → 新 (oldCH-y, x). 逆写像 dst(X,Y) → src(x=Y, y=oldCH-X)
   const A=[0,1,-1,0],b=[0,oldCH];
-  for(const l of gLayers)_transformLayer(l,newW,newH,A,b);
-  CW=newW;CH=newH;
-  _disposeAllStrokeDiffSnapshots();_resetTimeline(false);_resizeStrokeBuf();
+  // v72: 履歴は消さず, 旧チャンクを保持して undo/redo は差し替えのみ (サイズ変更と同じ方式)
+  const rec=[];
+  for(const l of gLayers){
+    const src=[];for(const row of _chunkGrid(l))for(const c of row)if(c.fbo&&c.tex)src.push(c);
+    const oldGrid=l.chunks||_chunkGrid(l),nGrid=_makeChunkGrid(newW,newH);
+    _xfRun(src,nGrid,newW,newH,CHUNK_SIZE,A,b,(rx,ry)=>_ensureGridChunk(nGrid,rx,ry));
+    _installChunks(l,nGrid);rec.push({L:l,o:oldGrid,n:nGrid});
+  }
+  CW=newW;CH=newH;_resizeStrokeBuf();
+  const ref0={cx:refTransform.cx,cy:refTransform.cy,rot:refTransform.rot};
+  const syncUI=()=>{
+    document.getElementById('sz-cur').textContent=CW+'×'+CH;
+    document.querySelectorAll('.sz-opt').forEach(o=>o.classList.toggle('cur',+o.dataset.w===CW&&+o.dataset.h===CH));
+    fitView();
+  };
   // 下絵も一緒に回す
-  {const cx=refTransform.cx,cy=refTransform.cy;refTransform.cx=oldCH-cy;refTransform.cy=cx;refTransform.rot+=Math.PI/2;}
-  document.getElementById('sz-cur').textContent=CW+'×'+CH;
-  document.querySelectorAll('.sz-opt').forEach(o=>o.classList.toggle('cur',+o.dataset.w===CW&&+o.dataset.h===CH));
-  fitView();renderLayers();scheduleDraw();
-  setTimeout(()=>{lastCaptureTime=0;captureNow('canvas_rotate');showToast(`キャンバス回転完了 ${CW}×${CH}`);},0);
+  refTransform.cx=oldCH-ref0.cy;refTransform.cy=ref0.cx;refTransform.rot=ref0.rot+Math.PI/2;
+  const swap=(toNew)=>{
+    cancelSel();
+    for(const r of rec)_installChunks(r.L,toNew?r.n:r.o);
+    CW=toNew?newW:oldCW;CH=toNew?newH:oldCH;_resizeStrokeBuf();
+    if(toNew){const nx=oldCH-refTransform.cy,ny=refTransform.cx;refTransform.cx=nx;refTransform.cy=ny;refTransform.rot+=Math.PI/2;}
+    else{const nx=refTransform.cy,ny=oldCH-refTransform.cx;refTransform.cx=nx;refTransform.cy=ny;refTransform.rot-=Math.PI/2;}
+    syncUI();
+  };
+  let ob=0;for(const r of rec)ob+=_gridBytes(r.o);
+  _histPush({kind:'rotate',label:'90°回転',tlStart:t0,tlEnd:Math.max(t0,timeline.length-1),bytes:ob,
+    undo(){swap(false);},redo(){swap(true);},
+    dispose(){for(const r of rec)_deleteChunkGrid(this.state==='undone'?r.n:r.o);}});
+  syncUI();renderLayers();scheduleDraw();
+  showToast(`キャンバス回転完了 ${CW}×${CH} (元に戻せます)`);
 }
 document.getElementById('rotate-canvas-btn').addEventListener('pointerdown',e=>{e.preventDefault();e.stopPropagation();rotateCanvas90CW();});
 
@@ -6176,55 +6263,77 @@ function drawRefHandles(ctx){
 }
 
 // ── 塗りつぶし（BFS） ────────────────────────────────────
+// ── 塗りつぶし (v69: 全解像度. スキャンライン + チャンク単位のオンデマンド読み込み) ──
+// 旧実装はレイヤー全面を CPU に読み (4x で約 248MB), 画素ごとに配列へ push して BFS していたため大サイズで破綻した.
+// 新実装: 必要なチャンクだけを読み込み, 水平スパン単位で塗り広げる (4 近傍. 判定は従来どおり乗算済み RGBA の差の和 ≦ しきい値).
+function _fillCore(layer,x0,y0,thresh,col,beforeWrite){
+  const grid=_chunkGrid(layer),rows=grid.length,cols=grid[0].length,csx=grid[0][0].cw,csy=grid[0][0].ch;
+  const W=CW,H=CH,cache=[];for(let r=0;r<rows;r++)cache.push(new Array(cols).fill(null));
+  const slot=(x,y)=>{
+    const rx=Math.min(cols-1,(x/csx)|0),ry=Math.min(rows-1,(y/csy)|0);let s2=cache[ry][rx];
+    if(!s2){
+      const c=grid[ry][rx],d=new Uint8Array(c.cw*c.ch*4);
+      if(c.fbo){gl.bindFramebuffer(gl.READ_FRAMEBUFFER,c.fbo);gl.readPixels(0,0,c.cw,c.ch,gl.RGBA,gl.UNSIGNED_BYTE,d);gl.bindFramebuffer(gl.READ_FRAMEBUFFER,null);}
+      s2=cache[ry][rx]={c,d,v:new Uint8Array(c.cw*c.ch),dirty:false,rx,ry};
+    }
+    return s2;
+  };
+  const [fr,fg,fb,fa]=col;
+  const s0=slot(x0,y0),c0=s0.c,p0=((c0.ch-1-(y0-c0.oy))*c0.cw+(x0-c0.ox))*4;
+  const tR=s0.d[p0],tG=s0.d[p0+1],tB=s0.d[p0+2],tA=s0.d[p0+3];
+  if(Math.abs(tR-fr)+Math.abs(tG-fg)+Math.abs(tB-fb)+Math.abs(tA-fa)<=thresh)return {same:true};
+  const ok=(x,y)=>{ // 未訪問 かつ 対象色に近い
+    const s2=slot(x,y),c=s2.c,q=(c.ch-1-(y-c.oy))*c.cw+(x-c.ox);
+    if(s2.v[q])return false;
+    const p=q*4,d=s2.d;
+    return Math.abs(d[p]-tR)+Math.abs(d[p+1]-tG)+Math.abs(d[p+2]-tB)+Math.abs(d[p+3]-tA)<=thresh;
+  };
+  let minX=1e9,maxX=-1,minY=1e9,maxY=-1,count=0;
+  const stack=[x0,y0];
+  while(stack.length){
+    const y=stack.pop(),x=stack.pop();
+    if(!ok(x,y))continue;
+    let xl=x;while(xl>0&&ok(xl-1,y))xl--;
+    let xr=x;while(xr<W-1&&ok(xr+1,y))xr++;
+    for(let i=xl;i<=xr;i++){ // スパンを塗って訪問済みにする
+      const s2=slot(i,y),c=s2.c,q=(c.ch-1-(y-c.oy))*c.cw+(i-c.ox),p=q*4;
+      s2.d[p]=fr;s2.d[p+1]=fg;s2.d[p+2]=fb;s2.d[p+3]=fa;s2.v[q]=1;s2.dirty=true;
+    }
+    count+=xr-xl+1;if(xl<minX)minX=xl;if(xr>maxX)maxX=xr;if(y<minY)minY=y;if(y>maxY)maxY=y;
+    for(const yy of [y-1,y+1]){ // 上下の行から, 未訪問で対象色の連なり 1 つにつき 1 つの種を積む
+      if(yy<0||yy>=H)continue;
+      let inRun=false;
+      for(let xx=xl;xx<=xr;xx++){
+        const good=ok(xx,yy);
+        if(good&&!inRun){stack.push(xx,yy);inRun=true;}else if(!good)inRun=false;
+      }
+    }
+  }
+  const bbox={x:minX,y:minY,w:maxX-minX+1,h:maxY-minY+1};
+  if(beforeWrite)beforeWrite(bbox); // 書き込み前の GPU 内容を履歴用に保存する機会
+  for(let r=0;r<rows;r++)for(let c2=0;c2<cols;c2++){
+    const s2=cache[r][c2];if(!s2||!s2.dirty)continue;
+    let ch=s2.c;if(!ch.fbo)ch=_ensureChunk(layer,s2.rx,s2.ry)||ch;
+    if(!ch||!ch.tex)continue;
+    gl.bindTexture(gl.TEXTURE_2D,ch.tex);gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,ch.cw,ch.ch,gl.RGBA,gl.UNSIGNED_BYTE,s2.d);gl.bindTexture(gl.TEXTURE_2D,null);
+  }
+  return {count,bbox};
+}
 async function floodFill(canvasX,canvasY){
-  if(!_requireSingleChunk('塗りつぶし'))return; // v68: 全面読み出し方式のため 4096 以下のみ (次の更新で全解像度化)
   const x0=Math.floor(canvasX),y0=Math.floor(canvasY);
   if(x0<0||x0>=CW||y0<0||y0>=CH)return;
   const l=gLayers[gActiveIdx];if(!l)return;
-  const rgba=readR8Full(l); // RGBA: 4 bytes/pixel
   const thresh=typeof _fillThresh==='number'?_fillThresh:30;
-  // 塗りつぶし色（pre-multiplied alpha）
-  let fr,fg,fb,fa;
+  let fr,fg,fb,fa; // 塗りつぶし色 (乗算済み)
   if(eraserOn){fr=0;fg=0;fb=0;fa=0;}
   else{const[r,g,b,a]=inkRGBA;fa=Math.round(a*255);fr=Math.round(r*fa);fg=Math.round(g*fa);fb=Math.round(b*fa);}
-  // タッチ点のターゲット色を取得（FBO座標: y反転）
-  const glR0=CH-1-y0;
-  const pi0=(glR0*CW+x0)*4;
-  const tR=rgba[pi0],tG=rgba[pi0+1],tB=rgba[pi0+2],tA=rgba[pi0+3];
-  // 既に同色ならスキップ
-  const dFill=Math.abs(tR-fr)+Math.abs(tG-fg)+Math.abs(tB-fb)+Math.abs(tA-fa);
-  if(dFill<=thresh){showToast('既に同じ色です');return;}
-  showToast('塗りつぶし中…');
-  const visited=new Uint8Array(CW*CH);
-  let bx0=1e9,bx1=-1,by0=1e9,by1=-1; // v68: 変更範囲
-  const stk=[];stk.push(x0,y0);
-  const glR0v=CH-1-y0;visited[glR0v*CW+x0]=1;
-  let cnt=0;
-  while(stk.length>0){
-    const py=stk.pop(),px=stk.pop();
-    const gr=CH-1-py;
-    const pi=(gr*CW+px)*4;
-    rgba[pi]=fr;rgba[pi+1]=fg;rgba[pi+2]=fb;rgba[pi+3]=fa;
-    cnt++;if(px<bx0)bx0=px;if(px>bx1)bx1=px;if(py<by0)by0=py;if(py>by1)by1=py;
-    const nb=[[px-1,py],[px+1,py],[px,py-1],[px,py+1]];
-    for(const[nx,ny]of nb){
-      if(nx<0||nx>=CW||ny<0||ny>=CH)continue;
-      const nr=CH-1-ny;
-      const ni=nr*CW+nx;
-      if(visited[ni])continue;
-      const npi=ni*4;
-      const d=Math.abs(rgba[npi]-tR)+Math.abs(rgba[npi+1]-tG)+Math.abs(rgba[npi+2]-tB)+Math.abs(rgba[npi+3]-tA);
-      if(d>thresh)continue;
-      visited[ni]=1;stk.push(nx,ny);
-    }
-    if(cnt%40000===0)await new Promise(r=>setTimeout(r,0));
-  }
-  const fr0={x:bx0,y:by0,w:bx1-bx0+1,h:by1-by0+1};
-  const ftx=_txBegin(l,'塗りつぶし');_txStash(ftx,l,fr0); // 書き換え前に変更範囲を保存
-  writeR8Full(l,rgba);
-  _rec({type:'fill',layerId:l.id,layerName:l.name,x:x0/CW,y:y0/CH,eraserOn});
-  _txCommit(ftx,l,fr0,'塗りつぶし');
-  showToast('塗りつぶし完了 ('+cnt+'px)');
+  showToast('塗りつぶし中…');await _tick();
+  let ftx=null;
+  const res=_fillCore(l,x0,y0,thresh,[fr,fg,fb,fa],bb=>{ftx=_txBegin(l,'塗りつぶし');_txStash(ftx,l,bb);});
+  if(res.same){showToast('既に同じ色です');return;}
+  _rec({type:'fill',layerId:l.id,layerName:l.name,x:x0/CW,y:y0/CH,eraserOn,thresh,layerColor:eraserOn?undefined:[...inkRGBA]});
+  _txCommit(ftx,l,res.bbox,'塗りつぶし');
+  scheduleDraw();showToast('塗りつぶし完了 ('+res.count+'px)');
 }
 
 // ── 3点透視法 ────────────────────────────────────────────
@@ -6992,4 +7101,11 @@ function initOpacSlider(sliderId,labelId,toolKey,defOp){
   </div>
   </div>
 </div>
-
+<script>
+// PWA: Service Worker 登録 (https 配信時のみ有効. オフライン起動用)
+if('serviceWorker' in navigator && location.protocol==='https:'){
+  window.addEventListener('load',()=>{navigator.serviceWorker.register('sw.js').catch(e=>console.warn('SW登録失敗',e));});
+}
+</script>
+</body>
+</html>
